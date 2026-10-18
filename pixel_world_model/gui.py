@@ -9,44 +9,35 @@ from tkinter import ttk, filedialog, messagebox
 from pixel_world_model.config import DEFAULTS, PROJECT, SETTINGS, load, save, validate
 
 GROUPS = {
-    'Data': [('policy_model', 'C51 policy (.zip)', 'file'), ('dataset', 'Dataset directory', 'directory'),
-             ('collection_mode', 'Sampling mode', 'collection_mode'),
-             ('collection_workers', 'Collection workers', ''),
-             ('episodes', 'Episodes to play', ''), ('validation_episodes', 'Validation episodes', ''),
-             ('samples_per_episode', 'Samples per episode', ''), ('resolution', 'Image resolution', 'resolution'),
-             ('exploration', 'Random action probability', ''), ('seed', 'Seed', ''),
-             ('episode_limit', 'Safety cap (transitions per episode)', '')],
-    'Step 1: VAE': [('dataset', 'Dataset directory', 'directory'), ('latent_dim', 'Latent dimension', ''),
-                    ('beta', 'KL weight (beta)', ''),
-                    ('vae_foreground_weight', 'Non-black pixel weight (black = 1)', ''),
-                    ('vae_lr', 'Learning rate', ''),
-                    ('vae_batch', 'Batch size', ''), ('vae_epochs', 'Total epochs', ''),
-                    ('vae_output', 'Checkpoint output directory', 'directory'),
-                    ('vae_resume', 'Resume checkpoint (optional)', 'file'),
-                    ('vae_checkpoint', 'VAE checkpoint to inspect / use in Step 2', 'checkpoint')],
-    'Step 2: Dynamics': [('dataset', 'Dataset directory', 'directory'),
-                        ('vae_checkpoint', 'Frozen VAE checkpoint', 'checkpoint'),
-                        ('dynamics_foreground_weight', 'Non-black pixel weight (black = 1)', ''),
-                        ('dynamics_pixel_loss_weight', 'Visual prediction loss weight (0 = off)', ''),
-                        ('dynamics_visual_batch', 'Visual samples per training batch', ''),
-                        ('dynamics_lr', 'Learning rate', ''), ('dynamics_batch', 'Batch size', ''),
-                        ('dynamics_epochs', 'Total epochs', ''), ('hidden_width', 'Hidden width', ''),
-                        ('blocks', 'Residual blocks', 'blocks'),
-                        ('dynamics_output', 'Checkpoint output directory', 'directory'),
-                        ('dynamics_resume', 'Resume checkpoint (optional)', 'file'),
-                        ('dynamics_checkpoint', 'Dynamics checkpoint to inspect', 'checkpoint'),
-                        ('horizon', 'Inspection horizon', '')],
+    'Data collection': [
+        ('policy_model', 'C51 policy (.zip)', 'file'), ('dataset', 'Dataset directory (new for collection)', 'directory'),
+        ('collection_workers', 'Collection workers', ''), ('episodes', 'Episodes to play', ''),
+        ('validation_episodes', 'Held-out episodes', ''), ('resolution', 'Image resolution', 'resolution'),
+        ('exploration', 'Exploratory C51: random action probability', ''),
+        ('random_hold_max', 'Random behavior: maximum action hold (steps)', ''),
+        ('seed', 'Seed', ''), ('episode_limit', 'Safety cap (transitions per episode)', '')],
+    'Dynamics training': [
+        ('dataset', 'Dataset directory', 'directory'), ('latent_dim', 'Latent dimension', ''),
+        ('horizon', 'Training rollout horizon', ''), ('dynamics_lr', 'Learning rate', ''),
+        ('dynamics_batch', 'Batch size (at least 2)', ''), ('dynamics_epochs', 'Total epochs', ''),
+        ('hidden_width', 'Predictor hidden width', ''), ('blocks', 'Predictor residual blocks', ''),
+        ('ema_decay', 'EMA target decay', ''), ('variance_weight', 'Variance regularization weight', ''),
+        ('covariance_weight', 'Covariance regularization weight', ''),
+        ('std_target', 'Latent standard deviation target', ''),
+        ('seed', 'Seed', ''), ('checkpoint_frequency', 'Checkpoint frequency (epochs)', ''),
+        ('dynamics_output', 'Run output directory', 'directory'),
+        ('dynamics_resume', 'Resume joint checkpoint (optional)', 'file')],
 }
 
 
 class LossPlot:
-    """Live VAE objective plot drawn with Tk's native canvas."""
+    """Live training and validation objective plot drawn with Tk's native canvas."""
     TRAIN_COLOR = '#2563eb'
     VALIDATION_COLOR = '#d97706'
 
-    def __init__(self, parent, epochs):
+    def __init__(self, parent, epochs, stage='dynamics'):
         self.window = tk.Toplevel(parent)
-        self.window.title('VAE loss curve')
+        self.window.title('Joint dynamics — prediction MSE')
         self.window.geometry('760x440')
         self.window.minsize(540, 330)
         self.epochs = max(int(epochs), 1)
@@ -55,7 +46,9 @@ class LossPlot:
         self.train_loss = None
         self.validation_loss = None
 
-        ttk.Label(self.window, text='VAE objective: weighted BCE + β KL',
+        self.objective = tk.StringVar()
+        self._set_objective(stage)
+        ttk.Label(self.window, textvariable=self.objective,
                   font=('TkDefaultFont', 13, 'bold')).pack(anchor='w', padx=16, pady=(14, 2))
         self.summary = tk.StringVar(value='Waiting for the first training update…')
         ttk.Label(self.window, textvariable=self.summary).pack(anchor='w', padx=16, pady=(0, 8))
@@ -88,7 +81,12 @@ class LossPlot:
         except tk.TclError:
             return False
 
-    def reset(self, epochs):
+    def _set_objective(self, stage='dynamics'):
+        self.window.title('Joint dynamics — prediction MSE')
+        self.objective.set('Autoregressive latent prediction MSE')
+
+    def reset(self, epochs, stage='dynamics'):
+        self._set_objective(stage)
         self.epochs = max(int(epochs), 1)
         self.training.clear()
         self.validation.clear()
@@ -152,7 +150,7 @@ class LossPlot:
                                font=('TkDefaultFont', 9))
         canvas.create_line(left, top, left, top+plot_height, fill='#6b7280', width=1)
         canvas.create_line(left, top+plot_height, width-right, top+plot_height, fill='#6b7280', width=1)
-        canvas.create_text(left, 1, text='Loss', anchor='nw', fill='#374151',
+        canvas.create_text(left, 1, text='MSE', anchor='nw', fill='#374151',
                            font=('TkDefaultFont', 9, 'bold'))
         canvas.create_text(left+plot_width/2, height-5, text='Epoch', anchor='s', fill='#374151',
                            font=('TkDefaultFont', 9, 'bold'))
@@ -184,16 +182,16 @@ class LossPlot:
 class Launcher:
     def __init__(self, root):
         self.root = root
-        root.title('Pixel world model — two-stage experiment')
+        root.title('Pixel world model — joint latent dynamics')
         root.geometry('900x800'); root.minsize(700, 600)
-        self.events = queue.Queue(); self.job = None; self.job_command = None; self.inspectors = []
+        self.events = queue.Queue(); self.job = None; self.job_command = None; self.dashboards = []
         self.loss_plot = None
         values = load()
         self.variables = {k: tk.StringVar(value=str(values[k])) for k in DEFAULTS}
         self.buttons = []
         self.notebook = None
         self.closing = False
-        ttk.Label(root, text='Collect → Train VAE → Inspect → Train dynamics → Inspect', font=('TkDefaultFont', 14)).pack(anchor='w', padx=16, pady=12)
+        ttk.Label(root, text='Collect trajectories → Train encoder + dynamics together', font=('TkDefaultFont', 14)).pack(anchor='w', padx=16, pady=12)
         notebook = ttk.Notebook(root)
         self.notebook = notebook
         notebook.pack(fill='both', expand=True, padx=12)
@@ -212,30 +210,28 @@ class Launcher:
             canvas.bind('<MouseWheel>', wheel)
             form.bind('<MouseWheel>', wheel)
             form.columnconfigure(1, weight=1)
-            all_fields = fields + [('device', 'Device', 'device'), ('checkpoint_frequency', 'Checkpoint frequency (epochs)', '')]
+            all_fields = fields + [('device', 'Device', 'device')]
             for row, (key, label, kind) in enumerate(all_fields):
                 ttk.Label(form, text=label).grid(row=row, column=0, sticky='w', padx=(0, 12), pady=5)
-                if kind in ('resolution', 'blocks', 'device', 'collection_mode'):
-                    choices = {'collection_mode': ('sampled', 'consecutive'), 'resolution': (64, 84, 128, 192, 256), 'blocks': (2, 3), 'device': ('auto', 'cpu', 'mps', 'cuda')}[kind]
+                if kind in ('resolution', 'device'):
+                    choices = {'resolution': (64, 84, 128, 192, 256), 'device': ('auto', 'cpu', 'mps', 'cuda')}[kind]
                     widget = ttk.Combobox(form, textvariable=self.variables[key], values=choices, state='readonly')
-                elif kind == 'checkpoint':
-                    paths = sorted((PROJECT / 'pixel_world_model' / 'checkpoints').rglob('*.pt'))
-                    widget = ttk.Combobox(form, textvariable=self.variables[key], values=[str(p.relative_to(PROJECT)) for p in paths])
-                    widget.configure(postcommand=lambda w=widget: w.configure(values=[str(p.relative_to(PROJECT)) for p in sorted((PROJECT/'pixel_world_model/checkpoints').rglob('*.pt'))]))
                 else:
                     widget = ttk.Entry(form, textvariable=self.variables[key])
                 widget.grid(row=row, column=1, sticky='ew', pady=5)
                 widget.bind('<MouseWheel>', wheel)
-                if kind in ('file', 'checkpoint', 'directory'):
+                if kind in ('file', 'directory'):
                     ttk.Button(form, text='Browse…', command=lambda k=key, d=kind: self.browse(k, d)).grid(row=row, column=2, padx=6)
             bar = ttk.Frame(tab, padding=10); bar.pack(fill='x')
-            if title == 'Data':
+            if title == 'Data collection':
                 self.button(bar, 'Collect dataset', 'collect')
-                ttk.Label(bar, text='Sampled: diverse examples for VAE · Consecutive: every transition for dynamics').pack(side='left', padx=10)
-            elif title == 'Step 1: VAE':
-                self.button(bar, 'Train Step 1', 'train-vae'); self.button(bar, 'Inspect VAE', 'inspect-vae')
+                ttk.Label(bar, text='Balanced skilled / exploratory / persistent random episodes · All transitions retained',
+                          wraplength=600).pack(side='left', padx=10)
             else:
-                self.button(bar, 'Train Step 2', 'train-dynamics'); self.button(bar, 'Inspect dynamics', 'inspect-dynamics')
+                self.button(bar, 'Train joint model', 'train-dynamics')
+                self.button(bar, 'Start live dashboard', 'serve-dynamics')
+                ttk.Label(bar, text='Latent MSE + anti-collapse regularization · No reconstruction loss',
+                          wraplength=400).pack(side='left', padx=10)
         bar = ttk.Frame(root, padding=12); bar.pack(fill='x')
         ttk.Button(bar, text='Save settings', command=self.persist).pack(side='left')
         self.cancel = ttk.Button(bar, text='Cancel job', command=self.stop, state='disabled'); self.cancel.pack(side='right')
@@ -280,8 +276,8 @@ class Launcher:
         c = self.persist()
         if c is None:
             return
-        inspection = command.startswith('inspect-')
-        if self.job is not None and not inspection:
+        dashboard = command == 'serve-dynamics'
+        if self.job is not None and not dashboard:
             return
         args = [sys.executable, '-u', '-m', 'pixel_world_model.cli', command]
         # Pass a snapshot so an open form cannot change an already-running job.
@@ -292,21 +288,21 @@ class Launcher:
         except OSError as exc:
             messagebox.showerror('Cannot launch job', str(exc), parent=self.root)
             return
-        if inspection:
-            self.inspectors.append(proc)
+        if dashboard:
+            self.dashboards.append(proc)
         else:
             self.job = proc
             self.job_command = command
             self.progress['value'] = 0
             self.cancel['state'] = 'normal'
             for button, cmd in self.buttons:
-                if not cmd.startswith('inspect-'):
+                if cmd != 'serve-dynamics':
                     button['state'] = 'disabled'
-            if command == 'train-vae':
+            if command == 'train-dynamics':
                 if self.loss_plot is None or not self.loss_plot.is_open():
-                    self.loss_plot = LossPlot(self.root, c['vae_epochs'])
+                    self.loss_plot = LossPlot(self.root, c['dynamics_epochs'])
                 else:
-                    self.loss_plot.reset(c['vae_epochs'])
+                    self.loss_plot.reset(c['dynamics_epochs'])
         self.status.set(f'Running {command}')
         for stream, structured in ((proc.stdout, True), (proc.stderr, False)):
             threading.Thread(target=self.read, args=(proc, stream, structured), daemon=True).start()
@@ -331,22 +327,25 @@ class Launcher:
     def poll(self):
         while not self.events.empty():
             proc, event = self.events.get()
+            if event['type'] == 'history':
+                event = event['event']
             if proc == self.job and event['type'] == 'device':
                 self.stats.set(f"Device: {event['device']}")
             if proc == self.job and event['type'] == 'validation':
-                self.stats.set(f"Epoch: {event['epoch']} | Validation: " + ' | '.join(f'{"BCE" if k == "reconstruction" else k}: {v:.6g}' for k, v in event.items() if k not in ('type', 'epoch')))
-                if self.job_command == 'train-vae' and self.loss_plot is not None and 'loss' in event:
-                    self.loss_plot.add_validation(event['epoch'], event['loss'])
+                self.stats.set(f"Epoch: {event['epoch']} | Validation: " + ' | '.join(f'{k}: {v:.6g}' for k, v in event.items() if k not in ('type', 'epoch')))
+                if self.job_command == 'train-dynamics' and self.loss_plot is not None and self.loss_plot.is_open() and 'latent_mse' in event:
+                    self.loss_plot.add_validation(event['epoch'], event['latent_mse'])
             if event['type'] == 'progress' and proc == self.job:
                 self.progress['value'] = 100*event['current']/max(event['total'], 1)
                 if 'epoch' in event:
-                    self.stats.set(f"Epoch: {event['epoch']} | Updates: {event['updates']} | " + ' | '.join(f'{"BCE" if k == "reconstruction" else k}: {event[k]:.6g}' for k in ('reconstruction', 'pixel_mse', 'kl', 'latent_mse') if k in event))
+                    self.stats.set(f"Epoch: {event['epoch']} | Updates: {event['updates']} | " + ' | '.join(f'{k}: {event[k]:.6g}' for k in ('latent_mse', 'loss', 'latent_std', 'below_target_fraction', 'variance', 'covariance') if k in event))
                 self.status.set(f"{event.get('phase', '')}: {event['current']}/{event['total']} | elapsed {event['elapsed']:.0f}s | ETA {event['eta']:.0f}s | loss {event.get('loss', '—')}")
                 if 'played_transitions' in event:
-                    self.stats.set(f"Played: {event['played_transitions']} transitions | Selected: {event['sampled_transitions']} samples | Seed: {event['episode_seed']}")
-                if (self.job_command == 'train-vae' and self.loss_plot is not None
-                        and event.get('phase') == 'vae' and 'epoch_position' in event and 'loss' in event):
-                    self.loss_plot.add_training(event['epoch_position'], event['loss'])
+                    self.stats.set(f"Played: {event['played_transitions']} transitions | Stored: {event['stored_transitions']} transitions | Seed: {event['episode_seed']}")
+                if (self.job_command == 'train-dynamics' and self.loss_plot is not None
+                        and self.loss_plot.is_open() and event.get('phase') == self.job_command.removeprefix('train-')
+                        and 'epoch_position' in event and 'latent_mse' in event):
+                    self.loss_plot.add_training(event['epoch_position'], event['latent_mse'])
             text = json.dumps(event) if event['type'] != 'log' else event['text']
             self.log.configure(state='normal'); self.log.insert('end', text+'\n')
             if int(self.log.index('end-1c').split('.')[0]) > 500:
@@ -356,9 +355,9 @@ class Launcher:
                 self.status.set(event['text'])
             if event['type'] == 'done' and proc == self.job:
                 if event.get('cancelled'):
-                    self.status.set('Cancelled before training; latent cache can be rebuilt.' if event.get('checkpoint_saved') is False else 'Cancelled; see saved checkpoint in log.')
+                    self.status.set('Cancelled; see saved dataset/checkpoint in log.')
                 else:
-                    self.status.set('Complete. Inspect results before starting the next stage.')
+                    self.status.set('Complete. Review prediction curves, latent spread, and held-out baselines.')
         if self.job is not None and self.job.poll() is not None:
             code = self.job.returncode
             self.job = None; self.cancel['state'] = 'disabled'
@@ -367,7 +366,7 @@ class Launcher:
                 button['state'] = 'normal'
             if code:
                 self.status.set('Job failed. See the error and diagnostics below.')
-        self.inspectors = [p for p in self.inspectors if p.poll() is None]
+        self.dashboards = [p for p in self.dashboards if p.poll() is None]
         self.root.after(100, self.poll)
 
     def close(self):
@@ -388,7 +387,7 @@ class Launcher:
             self.finish_close()
 
     def finish_close(self):
-        for proc in self.inspectors:
+        for proc in self.dashboards:
             if proc.poll() is None:
                 proc.terminate()
         self.root.destroy()

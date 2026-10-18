@@ -1,23 +1,15 @@
-import hashlib
 import json
 import signal
 import time
 from pathlib import Path
 import torch
 
-VERSION = 2
+VERSION = 2  # Dataset format; legacy recordings remain readable.
+CHECKPOINT_VERSION = 3
 
 
 def emit(kind, **fields):
     print(json.dumps({'type': kind, **fields}), flush=True)
-
-
-def fingerprint(path):
-    digest = hashlib.sha256()
-    with open(path, 'rb') as f:
-        for block in iter(lambda: f.read(1024 * 1024), b''):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def device_for(name='auto'):
@@ -50,8 +42,8 @@ def atomic_save(payload, path):
 
 def load_checkpoint(path, stage, device='cpu'):
     ck = torch.load(path, map_location=device, weights_only=False)
-    if ck.get('version') != VERSION or ck.get('stage') != stage:
-        raise ValueError(f'{path}: incompatible checkpoint. Select a new {stage} checkpoint; legacy joint models cannot be converted.')
+    if ck.get('version') != CHECKPOINT_VERSION or ck.get('stage') != stage:
+        raise ValueError(f'{path}: incompatible checkpoint. Select a new {stage} checkpoint; old VAE/frozen-dynamics models cannot be resumed by the joint trainer.')
     return ck
 
 

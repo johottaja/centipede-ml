@@ -1,5 +1,7 @@
 # Centipede RL
 
+The independent [joint latent world-model experiment](pixel_world_model/README.md) trains a visual encoder and action-conditioned dynamics together, with mixed-policy collection and live training curves. Launch it with `uv run python -m pixel_world_model`. The RL app below remains separate.
+
 A from-scratch Centipede clone trained with distributional DQN until the agent plays at a superhuman level.
 
 This repository is a project-driven study of state-of-the-art deep RL. I wrote things down as I went, implemented the methods rather than treating them as a black box, and kept the failed experiments. Other branches in this repo are the graveyard of those attempts: different extractors, PPO, relative coordinates, earlier DQN variants. The lessons from those runs are why the agent on `main` works.

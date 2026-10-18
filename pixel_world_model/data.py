@@ -37,26 +37,41 @@ class FrameWriter:
         self.pending.clear()
 
 
-def stratified_indices(start, end, limit, rng):
-    """One uniformly chosen transition per equal-duration bin, without duplicates."""
-    count = min(limit, end-start)
-    if count <= 0:
-        return []
-    edges = np.linspace(start, end, count+1, dtype=np.int64)
-    return [int(rng.integers(left, right)) for left, right in zip(edges[:-1], edges[1:], strict=True)]
-
-
-def training_indices(start, end, c, rng):
-    """Choose diverse VAE examples or every consecutive dynamics transition."""
-    if c.get('collection_mode', 'sampled') == 'consecutive':
-        return list(range(start, end))
-    return stratified_indices(start, end, c['samples_per_episode'], rng)
-
-
 def episode_splits(episodes, validation_episodes, seed):
     rng = np.random.default_rng(np.random.SeedSequence([seed, 2]))
     validation = set(int(i) for i in rng.permutation(episodes)[:validation_episodes])
     return ['validation' if i in validation else 'train' for i in range(episodes)]
+
+
+def behavior_modes(splits, seed):
+    """Balance behaviors independently within each episode-level split."""
+    modes = [''] * len(splits)
+    rng = np.random.default_rng(np.random.SeedSequence([seed, 4]))
+    for split in ('train', 'validation'):
+        ids = np.asarray([i for i, value in enumerate(splits) if value == split])
+        for position, eid in enumerate(rng.permutation(ids)):
+            modes[int(eid)] = ('skilled', 'exploratory', 'persistent_random')[position % 3]
+    return modes
+
+
+class BehaviorPolicy:
+    """Return None to request C51 inference, or an exploration action."""
+    def __init__(self, mode, seed, eid, exploration, hold_max):
+        self.mode, self.exploration, self.hold_max = mode, exploration, hold_max
+        self.rng = np.random.default_rng(np.random.SeedSequence([seed, eid, 3]))
+        self.remaining = 0
+        self.action = 0
+
+    def choose(self):
+        if self.mode == 'persistent_random':
+            if self.remaining == 0:
+                self.action = int(self.rng.integers(10))
+                self.remaining = int(self.rng.integers(1, self.hold_max + 1))
+            self.remaining -= 1
+            return self.action
+        if self.mode == 'exploratory' and self.rng.random() < self.exploration:
+            return int(self.rng.integers(10))
+        return None
 
 
 def _rollout_worker(pipe, target, resolution, limit):
@@ -73,7 +88,7 @@ def _rollout_worker(pipe, target, resolution, limit):
             if command == 'reset':
                 eid, seed = value
                 writer = FrameWriter(target, prefix=f'episode_{eid:06d}_frames')
-                actions, terminals = [], []
+                actions, terminals, truncations = [], [], []
                 obs, _ = env.reset(seed=seed)
                 writer.add(capture_frame(env, resolution))
                 pipe.send(('ok', (obs, None)))
@@ -85,13 +100,16 @@ def _rollout_worker(pipe, target, resolution, limit):
                     obs, _, terminated, truncated, _ = env.step(value)
                     writer.add(capture_frame(env, resolution))
                     actions.append(value)
-                    terminals.append(terminated or truncated)
+                    terminals.append(terminated)
+                    truncations.append(truncated)
                     done = terminated or truncated or len(actions) >= limit
                     reason = 'terminal' if terminated else 'truncated' if truncated else 'safety_cap'
+                    if done and not (terminated or truncated):
+                        truncations[-1] = True
                 result = None
                 if done:
                     writer.flush()
-                    result = (eid, writer.shards, actions, terminals, reason)
+                    result = (eid, writer.shards, actions, terminals, truncations, reason)
                 pipe.send(('ok', (obs, result)))
     except BaseException:
         try:
@@ -108,6 +126,7 @@ def parallel_episodes(c, target, policy, cancel, report):
     """Batch inference centrally, and simulate/render/write in spawned processes."""
     import multiprocessing as mp
     from pixel_world_model.policy import greedy_actions
+    modes = behavior_modes(episode_splits(c['episodes'], c['validation_episodes'], c['seed']), c['seed'])
     context = mp.get_context('spawn')
     workers, active = [], {}
     next_eid = 0
@@ -127,7 +146,7 @@ def parallel_episodes(c, target, policy, cancel, report):
         pipe = workers[slot][0]
         pipe.send(('reset', (eid, c['seed'] + eid)))
         obs, _ = receive(pipe)
-        active[slot] = [eid, obs, np.random.default_rng(np.random.SeedSequence([c['seed'], eid, 3]))]
+        active[slot] = [eid, obs, BehaviorPolicy(modes[eid], c['seed'], eid, c['exploration'], c['random_hold_max'])]
 
     try:
         for slot in range(min(c['collection_workers'], c['episodes'])):
@@ -146,11 +165,11 @@ def parallel_episodes(c, target, policy, cancel, report):
             else:
                 chosen, greedy_slots = {}, []
                 for slot in slots:
-                    rng = active[slot][2]
-                    if rng.random() < c['exploration']:
-                        chosen[slot] = int(rng.integers(10))
-                    else:
+                    action = active[slot][2].choose()
+                    if action is None:
                         greedy_slots.append(slot)
+                    else:
+                        chosen[slot] = action
                 if greedy_slots:
                     predicted = greedy_actions(policy, np.stack([active[slot][1] for slot in greedy_slots]))
                     chosen.update(zip(greedy_slots, map(int, predicted), strict=True))
@@ -191,17 +210,16 @@ def collect(c):
         raise ValueError('Dataset directory is not empty. Select a new directory to preserve existing data.')
     target.mkdir(parents=True, exist_ok=True)
     cancel = Cancellation()
-    rng = np.random.default_rng(c['seed'])
-    sampling_rng = np.random.default_rng(np.random.SeedSequence([c['seed'], 1]))
     splits = episode_splits(c['episodes'], c['validation_episodes'], c['seed'])
+    modes = behavior_modes(splits, c['seed'])
     device = device_for(c['device'])
     emit('device', device=str(device))
     policy_path = resolve_policy_model(c['policy_model'].removesuffix('.zip'))
     policy = load_c51_policy(policy_path, device)
     writer = FrameWriter(target)
     env = make_rollout_env() if c.get('collection_workers', 1) == 1 else None
-    actions, states, nexts, episode_ids, terminals = [], [], [], [], []
-    episodes, sampled_indices = [], []
+    actions, states, nexts, episode_ids, terminals, truncations = [], [], [], [], [], []
+    episodes = []
     start = time.monotonic()
     seed = c['seed']
     emit('start', phase='collection', total=c['episodes'],
@@ -213,14 +231,14 @@ def collect(c):
         nonlocal reported_played
         reported_played = max(reported_played, len(actions) if played is None else played)
         progress(start, len(episodes), c['episodes'], phase='collection',
-                 played_transitions=reported_played, sampled_transitions=len(sampled_indices),
+                 played_transitions=reported_played, stored_transitions=len(actions),
                  episode_seed=seed)
 
     try:
         if env is None:
             results = parallel_episodes(c, target, policy, cancel, report)
             try:
-                for eid, shards, episode_actions, episode_terminals, reason in results:
+                for eid, shards, episode_actions, episode_terminals, episode_truncations, reason in results:
                     if not episode_actions:
                         for shard in shards:
                             (target / shard['file']).unlink()
@@ -236,11 +254,9 @@ def collect(c):
                     nexts.extend(range(first + 1, first + count + 1))
                     episode_ids.extend([len(episodes)] * count)
                     terminals.extend(episode_terminals)
-                    sample_rng = np.random.default_rng(np.random.SeedSequence([c['seed'], eid, 1]))
-                    selected = training_indices(begin, len(actions), c, sample_rng)
-                    sampled_indices.extend(selected)
+                    truncations.extend(episode_truncations)
                     episodes.append({'first_frame': first, 'start': begin, 'end': len(actions),
-                                     'seed': seed, 'split': splits[eid], 'sample_count': len(selected),
+                                     'seed': seed, 'split': splits[eid], 'behavior': modes[eid],
                                      'ended_by': reason})
                     report()
             finally:
@@ -254,28 +270,32 @@ def collect(c):
                 first = writer.add(capture_frame(env, c['resolution']))
                 current = first
                 begin = len(actions)
+                behavior = BehaviorPolicy(modes[eid], c['seed'], eid, c['exploration'], c['random_hold_max'])
                 terminated = truncated = False
                 for _ in range(c['episode_limit']):
                     if cancel.cancelled:
                         break
-                    action = int(rng.integers(10)) if rng.random() < c['exploration'] else greedy_action(policy, obs)
+                    action = behavior.choose()
+                    if action is None:
+                        action = greedy_action(policy, obs)
                     obs, _, terminated, truncated, _ = env.step(action)
                     nxt = writer.add(capture_frame(env, c['resolution']))
                     actions.append(action)
                     states.append(current)
                     nexts.append(nxt)
                     episode_ids.append(eid)
-                    terminals.append(terminated or truncated)
+                    terminals.append(terminated)
+                    truncations.append(truncated)
                     current = nxt
                     if len(actions) % 100 == 0:
                         report()
                     if terminated or truncated:
                         break
                 if len(actions) > begin:
-                    selected = training_indices(begin, len(actions), c, sampling_rng)
-                    sampled_indices.extend(selected)
+                    if not (terminated or truncated) and not cancel.cancelled:
+                        truncations[-1] = True
                     episodes.append({'first_frame': first, 'start': begin, 'end': len(actions),
-                                     'seed': seed, 'split': splits[eid], 'sample_count': len(selected),
+                                     'seed': seed, 'split': splits[eid], 'behavior': modes[eid],
                                      'ended_by': 'terminal' if terminated else 'truncated' if truncated else
                                                  'cancelled' if cancel.cancelled else 'safety_cap'})
                     report()
@@ -286,27 +306,26 @@ def collect(c):
         if env is not None:
             env.close()
     if len(episodes) < 2:
-        raise ValueError('Need at least two episodes for validation. Collect again into a new directory.')
+        emit('log', text='Partial dataset preserved, but at least two episodes are needed for training/validation.')
     # A cancelled prefix may contain only one of the preassigned splits.
-    if cancel.cancelled and len({ep['split'] for ep in episodes}) == 1:
+    if cancel.cancelled and len(episodes) >= 2 and len({ep['split'] for ep in episodes}) == 1:
         replacement = 'validation' if episodes[0]['split'] == 'train' else 'train'
         episodes[-1]['split'] = replacement
         emit('log', text='Partial collection: reassigned the last episode to retain both splits.')
     np.savez(target / 'transitions.npz', actions=np.asarray(actions, dtype=np.int64),
-             states=np.asarray(states), nexts=np.asarray(nexts), episodes=np.asarray(episode_ids),
-             terminals=np.asarray(terminals, dtype=bool), sampled_indices=np.asarray(sampled_indices, dtype=np.int64))
+             states=np.asarray(states, dtype=np.int64), nexts=np.asarray(nexts, dtype=np.int64), episodes=np.asarray(episode_ids, dtype=np.int64),
+             terminals=np.asarray(terminals, dtype=bool), truncations=np.asarray(truncations, dtype=bool))
     signature = inspect.signature(CentipedeEnv.__init__)
     rewards = {k: p.default for k, p in signature.parameters.items() if k.startswith('reward_') or k == 'proximity_distance_tiles'}
     meta = {'version': VERSION, 'id': str(uuid.uuid4()), 'resolution': c['resolution'],
             'frame_stack': 4, 'frame_gap': 4, 'shards': writer.shards, 'episodes': episodes,
             'policy_model': policy_path, 'environment_defaults': rewards, 'config': c,
-            'count': len(actions), 'sampled_count': len(sampled_indices),
-            'collection_mode': c.get('collection_mode', 'sampled'),
-            'sampling': 'consecutive_v1' if c.get('collection_mode') == 'consecutive' else 'stratified_episode_v1', 'cancelled': cancel.cancelled}
+            'count': len(actions), 'collection_mode': 'mixed_consecutive',
+            'sampling': 'all_transitions', 'cancelled': cancel.cancelled}
     (target / 'manifest.json').write_text(json.dumps(meta, indent=2))
     report()
     emit('done', dataset=str(target), cancelled=cancel.cancelled, played_transitions=len(actions),
-         sampled_transitions=len(sampled_indices),
+         stored_transitions=len(actions),
          training_episodes=sum(ep['split'] == 'train' for ep in episodes),
          validation_episodes=sum(ep['split'] == 'validation' for ep in episodes))
 
@@ -319,13 +338,15 @@ class TransitionDataset(Dataset):
             raise ValueError('Incompatible dataset; recollect with this experiment.')
         with np.load(self.root / 'transitions.npz') as data:
             self.transitions = {key: data[key] for key in data.files}
-        eligible = self.transitions.get('sampled_indices', np.arange(len(self.transitions['actions'])))
+        eligible = np.arange(len(self.transitions['actions']))
         self.sample_indices = np.asarray(eligible, dtype=np.int64)
         if (len(self.sample_indices) == 0 or np.any(np.diff(self.sample_indices) <= 0) or
                 self.sample_indices[0] < 0 or self.sample_indices[-1] >= len(self.transitions['actions'])):
-            raise ValueError('Dataset sampled indices are invalid; recollect into a new directory.')
+            raise ValueError('Dataset contains no transitions; collect a nonempty dataset before training.')
         self.indices = np.asarray([i for i in self.sample_indices
                                    if split is None or self.meta['episodes'][int(self.transitions['episodes'][i])]['split'] == split], dtype=np.int64)
+        for episode in self.meta['episodes']:
+            episode.setdefault('behavior', 'unknown')
         self.starts = [shard['start'] for shard in self.meta['shards']]
         self.cache = OrderedDict()
 
@@ -359,3 +380,50 @@ class TransitionDataset(Dataset):
         eid = int(self.transitions['episodes'][start])
         end = min(start+horizon, self.meta['episodes'][eid]['end'])
         return [self.raw(i) for i in range(start, end)]
+
+
+class SequenceDataset(TransitionDataset):
+    """All starts are eligible; pad at boundaries and mask missing futures."""
+    def __init__(self, root, split=None):
+        super().__init__(root, split)
+        self.episode_indices = [np.arange(ep['start'], ep['end'], dtype=np.int64)
+                                for ep in self.meta['episodes']
+                                if (split is None or ep['split'] == split) and ep['end'] > ep['start']]
+        # Internal terminal flags also bound a window, even in malformed old recordings.
+        if np.any((self.transitions['actions'] < 0) | (self.transitions['actions'] >= 10)):
+            raise ValueError('Dataset contains actions outside Discrete(10).')
+
+    def sample_order(self, rng):
+        chosen = rng.integers(len(self.episode_indices), size=len(self.indices))
+        return np.asarray([rng.choice(self.episode_indices[int(eid)]) for eid in chosen], dtype=np.int64)
+
+    def sequence(self, index, horizon):
+        index = int(index)
+        eid = int(self.transitions['episodes'][index])
+        end = self.meta['episodes'][eid]['end']
+        frames = [self.stack(int(self.transitions['states'][index]), eid)]
+        actions = np.zeros(horizon, dtype=np.int64)
+        mask = np.zeros(horizon, dtype=np.float32)
+        stopped = False
+        for step in range(horizon):
+            current = index + step
+            if stopped or current >= end:
+                frames.append(frames[-1])
+                continue
+            if int(self.transitions['episodes'][current]) != eid:
+                raise ValueError('Dataset episode ranges are inconsistent.')
+            frames.append(self.stack(int(self.transitions['nexts'][current]), eid))
+            actions[step] = self.transitions['actions'][current]
+            mask[step] = 1
+            stopped = bool(self.transitions['terminals'][current])
+            if 'truncations' in self.transitions:
+                stopped |= bool(self.transitions['truncations'][current])
+        return np.stack(frames), actions, mask
+
+    def batch(self, indices, horizon, device):
+        rows = [self.sequence(i, horizon) for i in indices]
+        frames = torch.as_tensor(np.stack([row[0] for row in rows]), device=device,
+                                 dtype=torch.float32) / 255
+        actions = torch.as_tensor(np.stack([row[1] for row in rows]), device=device)
+        mask = torch.as_tensor(np.stack([row[2] for row in rows]), device=device)
+        return frames, actions, mask
