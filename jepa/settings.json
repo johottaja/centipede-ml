@@ -1,7 +1,7 @@
 {
   "policy_model": "models/dqn_centipede",
-  "dataset": "/Users/joonas/dev/ml_ai/centipede/pixel_world_model/data/joint_20261009_184632",
-  "collection_workers": 4,
+  "dataset": "/Users/joonas/dev/ml_ai/centipede/jepa/data/jepa",
+  "collection_workers": 8,
   "episodes": 500,
   "validation_episodes": 50,
   "resolution": 128,
@@ -11,9 +11,9 @@
   "episode_limit": 10000,
   "latent_dim": 512,
   "dynamics_lr": 0.0001,
-  "dynamics_batch": 64,
+  "dynamics_batch": 32,
   "dynamics_epochs": 100,
-  "hidden_width": 256,
+  "hidden_width": 512,
   "blocks": 3,
   "horizon": 5,
   "ema_decay": 0.99,
@@ -22,6 +22,6 @@
   "std_target": 1.0,
   "checkpoint_frequency": 5,
   "device": "mps",
-  "dynamics_output": "/Users/joonas/dev/ml_ai/centipede/pixel_world_model/checkpoints/joint_20261009_184632",
+  "dynamics_output": "/Users/joonas/dev/ml_ai/centipede/jepa/checkpoints/joint_20261009_184632",
   "dynamics_resume": ""
 }

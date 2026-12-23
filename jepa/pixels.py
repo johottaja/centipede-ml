@@ -3,7 +3,7 @@ import torch
 from torch.nn import functional as F
 import numpy as np
 from core.env import CentipedeEnv
-from pixel_world_model.nets import FRAME_GAP, IMG_SIZE
+from jepa.nets import FRAME_GAP, IMG_SIZE
 
 
 def resize_grayscale(rgb, resolution=IMG_SIZE):

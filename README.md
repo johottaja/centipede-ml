@@ -1,6 +1,6 @@
 # Centipede RL
 
-The independent [joint latent world-model experiment](pixel_world_model/README.md) trains a visual encoder and action-conditioned dynamics together, with mixed-policy collection and live training curves. Launch it with `uv run python -m pixel_world_model`. The RL app below remains separate.
+The independent [Action-Conditioned JEPA experiment](jepa/README.md) trains a patch ViT encoder, 2D masked spatial predictor, action-conditioned dynamics predictor, and reward/value heads with a latent CEM planner. Launch it with `uv run python -m jepa`. The RL app below remains separate.
 
 A from-scratch Centipede clone trained with distributional DQN until the agent plays at a superhuman level.
 

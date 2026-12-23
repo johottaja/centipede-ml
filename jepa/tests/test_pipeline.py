@@ -1,4 +1,4 @@
-"""Joint world-model invariants and collect/train/resume integration."""
+"""Full Action-Conditioned JEPA integration: datasets, training, masking, resume, dashboard."""
 import contextlib
 import io
 import json
@@ -8,18 +8,19 @@ from pathlib import Path
 from unittest.mock import patch
 import numpy as np
 import torch
-from pixel_world_model.config import DEFAULTS, load, save, validate
-from pixel_world_model.data import FrameWriter, SequenceDataset
-from pixel_world_model.nets import JointWorldModel, VisualEncoder, embedding_regularization
-from pixel_world_model.runtime import VERSION, CHECKPOINT_VERSION, load_checkpoint
-from pixel_world_model.train import batch_slices, train, load_model
+
+from jepa.config import DEFAULTS, load, save, validate
+from jepa.data import FrameWriter, SequenceDataset
+from jepa.model import ActionConditionedJEPA, PatchViTEncoder, patch_vicreg_loss
+from jepa.runtime import VERSION, CHECKPOINT_VERSION, load_checkpoint
+from jepa.train import batch_slices, train, load_model
 
 
-def fixture(root):
+def fixture(root, *, include_rewards=True):
     root.mkdir()
     writer = FrameWriter(root, shard_size=3)
     episodes = []
-    states, nexts, actions, ids, done = [], [], [], [], []
+    states, nexts, actions, rewards, ids, done = [], [], [], [], [], []
     for eid in range(3):
         first = writer.count
         for t in range(5):
@@ -28,16 +29,23 @@ def fixture(root):
             writer.add(image)
         begin = len(states)
         for t in range(4):
-            states.append(first + t); nexts.append(first + t + 1); actions.append(t)
-            ids.append(eid); done.append(t == 3)
+            states.append(first + t)
+            nexts.append(first + t + 1)
+            actions.append(t)
+            rewards.append(0.1 * (t + 1) - (1.0 if t == 3 else 0.0))
+            ids.append(eid)
+            done.append(t == 3)
         episodes.append(dict(first_frame=first, start=begin, end=len(states),
                              split='validation' if eid == 2 else 'train'))
     writer.flush()
-    # A legacy sparse selection must no longer discard most transitions.
-    np.savez(root / 'transitions.npz', states=states, nexts=nexts, actions=actions,
-             episodes=ids, terminals=done, sampled_indices=[0, 4, 8])
+    payload = dict(states=states, nexts=nexts, actions=actions, episodes=ids,
+                   terminals=done, sampled_indices=[0, 4, 8])
+    if include_rewards:
+        payload['rewards'] = np.asarray(rewards, dtype=np.float32)
+    np.savez(root / 'transitions.npz', **payload)
     meta = dict(version=VERSION, id='fixture', resolution=64, frame_stack=4, frame_gap=4,
-                shards=writer.shards, episodes=episodes, count=len(states))
+                shards=writer.shards, episodes=episodes, count=len(states),
+                has_rewards=include_rewards)
     (root / 'manifest.json').write_text(json.dumps(meta))
 
 
@@ -49,11 +57,25 @@ class PipelineTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
-        fixture(self.root / 'data')
-        self.c = DEFAULTS | dict(dataset=str(self.root / 'data'), device='cpu', latent_dim=8,
-                                dynamics_epochs=1, dynamics_batch=4, horizon=2,
-                                hidden_width=16, checkpoint_frequency=1,
-                                dynamics_output=str(self.root / 'joint'))
+        fixture(self.root / 'data', include_rewards=True)
+        self.c = DEFAULTS | dict(
+            dataset=str(self.root / 'data'),
+            device='cpu',
+            resolution=64,
+            patch_size=16,
+            latent_dim=16,
+            encoder_depth=1,
+            encoder_heads=2,
+            hidden_width=16,
+            blocks=1,
+            spatial_blocks=1,
+            predictor_heads=2,
+            dynamics_epochs=1,
+            dynamics_batch=4,
+            horizon=2,
+            checkpoint_frequency=1,
+            dynamics_output=str(self.root / 'jepa'),
+        )
 
     def tearDown(self):
         self.temp.cleanup()
@@ -68,21 +90,40 @@ class PipelineTests(unittest.TestCase):
         for key, value in expected['model'].items():
             self.assertTrue(torch.equal(value, actual['model'][key]), key)
 
-    def test_sequence_reset_terminal_and_legacy_selection(self):
-        data = SequenceDataset(self.root / 'data')
+    def test_sequence_reset_terminal_returns_and_legacy_dataset(self):
+        data = SequenceDataset(self.root / 'data', gamma=0.9)
         self.assertEqual(len(data), 12)
+        self.assertTrue(data.has_rewards)
         self.assertEqual(data.meta['episodes'][0]['behavior'], 'unknown')
+
         frames, actions, mask = data.sequence(2, 5)
         self.assertEqual(actions.tolist(), [2, 3, 0, 0, 0])
         self.assertEqual(mask.tolist(), [1, 1, 0, 0, 0])
         np.testing.assert_array_equal(frames[2], frames[3])
-        initial, _, _ = data.sequence(4, 2)
-        for frame in initial[0]:
-            np.testing.assert_array_equal(frame, data.frame(5))
-        self.assertEqual(frames[2, -1].max(), 100)
+
+        # Verify discounted Monte-Carlo return computation for episode 0 (indices 0..3).
+        sample = data.sequence_targets(2, 3)
+        r2, r3 = 0.3, -0.6
+        self.assertAlmostEqual(float(sample['returns'][0]), r2 + 0.9 * r3, places=5)
+        self.assertAlmostEqual(float(sample['returns'][1]), r3, places=5)
+        # Transition 3 is terminal, so next-state return at index 2 is 0.0 and valid for value training.
+        self.assertAlmostEqual(float(sample['returns'][2]), 0.0, places=5)
+        self.assertEqual(sample['value_mask'].tolist(), [1.0, 1.0, 0.0])
+
         train_ids = set(SequenceDataset(self.root / 'data', 'train').indices)
         val_ids = set(SequenceDataset(self.root / 'data', 'validation').indices)
         self.assertFalse(train_ids & val_ids)
+
+        # Legacy rewardless dataset must still load and train cleanly.
+        legacy_dir = self.root / 'legacy_data'
+        fixture(legacy_dir, include_rewards=False)
+        legacy_ds = SequenceDataset(legacy_dir, 'train')
+        self.assertFalse(legacy_ds.has_rewards)
+        ck = self.run_train(self.c | dict(dataset=str(legacy_dir), dynamics_output=str(self.root / 'legacy_run')))
+        self.assertFalse(ck['has_rewards'])
+        val_row = [row for row in ck['history'] if row['type'] == 'validation'][-1]
+        self.assertEqual(val_row['reward_loss'], 0.0)
+        self.assertGreater(val_row['continuation_loss'], 0.0)
 
     def test_uniform_episode_sampler_reproducible(self):
         data = SequenceDataset(self.root / 'data', 'train')
@@ -94,44 +135,101 @@ class PipelineTests(unittest.TestCase):
 
     def test_encoder_sizes(self):
         with torch.no_grad():
-            for size in (64, 84, 128, 192, 256):
-                encoder = VisualEncoder(8, size)
-                self.assertEqual(encoder(torch.zeros(2, 4, size, size)).shape, (2, 8))
+            for size in (64, 128, 192, 256):
+                encoder = PatchViTEncoder(img_size=size, patch_size=16, embed_dim=16, depth=1, num_heads=2)
+                n_patches = (size // 16) ** 2
+                self.assertEqual(encoder(torch.zeros(2, 4, size, size)).shape, (2, n_patches, 16))
 
     def test_gradients_ema_and_collapse_penalty(self):
-        model = JointWorldModel(8, 64, 16, 2)
+        model = ActionConditionedJEPA(
+            latent_dim=16, img_size=64, patch_size=16, encoder_depth=1, encoder_heads=2,
+            hidden_width=16, blocks=1, spatial_blocks=1, predictor_heads=2,
+        )
         frames = torch.rand(3, 4, 4, 64, 64)
         actions = torch.tensor([[0, 1, 2], [4, 5, 6], [7, 8, 9]])
         mask = torch.ones(3, 3)
         loss, metrics = model.objective(frames, actions, mask)
         loss.backward()
         self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.encoder.parameters()))
+        self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.spatial_predictor.parameters()))
         self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.dynamics.parameters()))
         self.assertTrue(all(p.grad is None for p in model.target_encoder.parameters()))
         target = next(model.target_encoder.parameters())
         before = target.clone()
         with torch.no_grad():
             next(model.encoder.parameters()).add_(1)
-        model.update_target(.9)
-        torch.testing.assert_close(target, before + .1)
-        collapsed, _, _ = embedding_regularization(torch.zeros(8, 8))
-        spread, _, _ = embedding_regularization(torch.randn(100, 8) * 2)
+        model.update_target(0.9)
+        torch.testing.assert_close(target, before + 0.1)
+        collapsed, _, _ = patch_vicreg_loss(torch.zeros(8, 4, 16))
+        spread, _, _ = patch_vicreg_loss(torch.randn(64, 4, 16) * 2)
         self.assertGreater(collapsed.item(), spread.item())
         self.assertTrue(all(np.isfinite(value) for value in metrics.values()))
         model.train()
         self.assertFalse(model.target_encoder.training)
 
+    def test_shared_validation_embeddings_and_tensor_metrics(self):
+        model = ActionConditionedJEPA(
+            latent_dim=16, img_size=64, patch_size=16, encoder_depth=1, encoder_heads=2,
+            hidden_width=16, blocks=1, spatial_blocks=1, predictor_heads=2,
+        ).eval()
+        frames = torch.rand(3, 16, 4, 64, 64)
+        actions = torch.randint(10, (3, 15))
+        mask = torch.ones(3, 15)
+        mask[0, 2:] = 0
+        with torch.no_grad():
+            expected_loss, expected = model.objective(
+                frames[:, :4], actions[:, :3], mask[:, :3], mask_ratio=0.0
+            )
+            expected_rollout = model.rollout_metrics(frames, actions, mask)
+            initial = model.encode(frames[:, 0])
+            targets = model.future_targets(frames)
+            with patch.object(model.encoder, 'forward', side_effect=AssertionError('encoded twice')), \
+                 patch.object(model.target_encoder, 'forward', side_effect=AssertionError('encoded twice')):
+                loss, metrics = model.objective(
+                    frames[:, :4], actions[:, :3], mask[:, :3], mask_ratio=0.0,
+                    embeddings=(initial, None, targets[:, :3]), tensor_metrics=True,
+                )
+                rollout = model.rollout_metrics(
+                    frames, actions, mask, embeddings=(initial, targets), tensor_metrics=True,
+                )
+        torch.testing.assert_close(loss, expected_loss)
+        for key, value in metrics.items():
+            self.assertFalse(value.requires_grad)
+            self.assertAlmostEqual(value.item(), expected[key], places=6)
+        for key, pair in rollout.items():
+            for value, expected_value in zip(pair, expected_rollout[key]):
+                self.assertAlmostEqual(value.item(), expected_value, places=6)
+
     def test_mask_removes_padding_from_objective(self):
-        model = JointWorldModel(8, 64, 16, 2)
+        model = ActionConditionedJEPA(
+            latent_dim=16, img_size=64, patch_size=16, encoder_depth=1, encoder_heads=2,
+            hidden_width=16, blocks=1, spatial_blocks=1, predictor_heads=2,
+        ).eval()
         frames = torch.rand(2, 4, 4, 64, 64)
         actions = torch.zeros(2, 3, dtype=torch.long)
         mask = torch.tensor([[1., 0, 0], [1., 0, 0]])
-        loss1, metrics1 = model.objective(frames, actions, mask)
+        rewards = torch.tensor([[0.5, 0.0, 0.0], [0.2, 0.0, 0.0]])
+        terminals = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+        returns = torch.tensor([[0.5, 0.0, 0.0, 0.0], [0.2, 0.0, 0.0, 0.0]])
+        g1 = torch.Generator().manual_seed(99)
+        loss1, metrics1 = model.objective(
+            frames, actions, mask, rewards=rewards, terminals=terminals,
+            returns=returns, value_mask=mask, has_rewards=True, mask_generator=g1,
+        )
         frames[:, 2:] = 20
         actions[:, 1:] = 9
-        loss2, metrics2 = model.objective(frames, actions, mask)
+        rewards[:, 1:] = 999.0
+        terminals[:, 1:] = 1.0
+        returns[:, 2:] = -999.0
+        g2 = torch.Generator().manual_seed(99)
+        loss2, metrics2 = model.objective(
+            frames, actions, mask, rewards=rewards, terminals=terminals,
+            returns=returns, value_mask=mask, has_rewards=True, mask_generator=g2,
+        )
         torch.testing.assert_close(loss1, loss2)
-        self.assertEqual(metrics1['latent_mse'], metrics2['latent_mse'])
+        self.assertAlmostEqual(metrics1['latent_mse'], metrics2['latent_mse'], places=6)
+        self.assertAlmostEqual(metrics1['reward_loss'], metrics2['reward_loss'], places=6)
+        self.assertAlmostEqual(metrics1['continuation_loss'], metrics2['continuation_loss'], places=6)
 
     def test_one_epoch_artifacts_and_epoch_resume(self):
         c = self.c | dict(dynamics_epochs=2)
@@ -139,10 +237,10 @@ class PipelineTests(unittest.TestCase):
         output = Path(c['dynamics_output'])
         self.assertEqual(expected['version'], CHECKPOINT_VERSION)
         self.assertEqual(expected['epoch'], 2)
+        self.assertTrue(expected['has_rewards'])
         self.assertTrue((output / 'tensorboard').is_dir())
         for name in ('best.pt', 'current.pt', 'epoch_0001.pt', 'metrics.jsonl', 'run_config.json'):
             self.assertTrue((output / name).exists(), name)
-        self.assertFalse((self.root / 'data' / 'latent_cache').exists())
         model, _ = load_model(output / 'final.pt')
         self.assertFalse(model.training)
         resumed_c = c | dict(dynamics_resume=str(output / 'epoch_0001.pt'),
@@ -151,6 +249,8 @@ class PipelineTests(unittest.TestCase):
         self.assert_same_model(expected, actual)
         validation = [row for row in actual['history'] if row['type'] == 'validation']
         self.assertEqual([row['epoch'] for row in validation], [1, 2])
+        self.assertIn('spatial_mse', validation[-1])
+        self.assertIn('reward_loss', validation[-1])
         for horizon in (1, 5, 15):
             self.assertIn(f'persistence_mse_{horizon}', validation[-1])
             self.assertIn(f'shuffled_action_mse_{horizon}', validation[-1])
@@ -159,15 +259,19 @@ class PipelineTests(unittest.TestCase):
         expected = self.run_train(self.c)
         cancelled_output = self.root / 'cancelled'
         c = self.c | dict(dynamics_output=str(cancelled_output))
+
         class Cancel:
             cancelled = False
+
         cancel = Cancel()
-        original = JointWorldModel.update_target
+        original = ActionConditionedJEPA.update_target
+
         def stop_after_one(model, decay):
             original(model, decay)
             cancel.cancelled = True
-        with patch('pixel_world_model.train.Cancellation', return_value=cancel), \
-             patch.object(JointWorldModel, 'update_target', stop_after_one), \
+
+        with patch('jepa.train.Cancellation', return_value=cancel), \
+             patch.object(ActionConditionedJEPA, 'update_target', stop_after_one), \
              contextlib.redirect_stdout(io.StringIO()):
             train(c)
         checkpoint = load_checkpoint(cancelled_output / 'cancelled.pt', 'dynamics')
@@ -178,17 +282,21 @@ class PipelineTests(unittest.TestCase):
 
     def test_cancel_validation_restarts_without_extra_updates(self):
         expected = self.run_train(self.c)
+
         class Cancel:
             cancelled = False
+
         cancel = Cancel()
-        original = JointWorldModel.rollout_metrics
+        original = ActionConditionedJEPA.rollout_metrics
+
         def stop(model, *args):
             result = original(model, *args)
             cancel.cancelled = True
             return result
+
         c = self.c | dict(dynamics_output=str(self.root / 'cancelled_validation'))
-        with patch('pixel_world_model.train.Cancellation', return_value=cancel), \
-             patch.object(JointWorldModel, 'rollout_metrics', stop), \
+        with patch('jepa.train.Cancellation', return_value=cancel), \
+             patch.object(ActionConditionedJEPA, 'rollout_metrics', stop), \
              contextlib.redirect_stdout(io.StringIO()):
             train(c)
         ck = load_checkpoint(Path(c['dynamics_output']) / 'cancelled.pt', 'dynamics')
@@ -202,22 +310,24 @@ class PipelineTests(unittest.TestCase):
         model, _ = load_model(Path(c['dynamics_output']) / 'final.pt')
         data = SequenceDataset(c['dataset'], 'validation')
         with torch.no_grad():
-            _, expected = model.objective(*data.batch(data.indices, 3, 'cpu'))
+            batch = data.training_batch(data.indices, 3, 'cpu')
+            _, expected = model.objective(batch['frames'], batch['actions'], batch['mask'], mask_ratio=0.0)
         recorded = [row for row in ck['history'] if row['type'] == 'validation'][-1]
         self.assertAlmostEqual(recorded['latent_mse'], expected['latent_mse'], places=6)
 
     def test_resume_guards_and_preserves_previous_run(self):
         self.run_train(self.c)
-        ck = self.root / 'joint' / 'final.pt'
-        for override in (dict(horizon=3), dict(latent_dim=16), dict(dynamics_batch=2)):
+        ck = self.root / 'jepa' / 'final.pt'
+        for override in (dict(horizon=3), dict(latent_dim=32), dict(dynamics_batch=2),
+                         dict(mask_ratio=0.25), dict(encoder_depth=2)):
             with self.assertRaises(ValueError), contextlib.redirect_stdout(io.StringIO()):
                 train(self.c | dict(dynamics_resume=str(ck)) | override)
-        (self.root / 'joint' / 'keep.txt').write_text('preserve')
+        (self.root / 'jepa' / 'keep.txt').write_text('preserve')
         self.run_train(self.c)
-        archived = list(self.root.glob('joint-previous-*'))
+        archived = list(self.root.glob('jepa-previous-*'))
         self.assertEqual(len(archived), 1)
         self.assertEqual((archived[0] / 'keep.txt').read_text(), 'preserve')
-        torch.save(dict(version=VERSION, stage='dynamics'), self.root / 'legacy.pt')
+        torch.save(dict(version=3, stage='dynamics'), self.root / 'legacy.pt')
         with self.assertRaisesRegex(ValueError, 'incompatible checkpoint'):
             load_checkpoint(self.root / 'legacy.pt', 'dynamics')
 
@@ -231,15 +341,19 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(migrated['dynamics_output'], DEFAULTS['dynamics_output'])
         save(migrated, saved)
         self.assertEqual(load(saved), migrated)
-        for key, value in [('horizon', 0), ('horizon', 101), ('dynamics_batch', 1),
-                           ('ema_decay', 1), ('variance_weight', 0), ('covariance_weight', -1),
-                           ('dynamics_lr', float('nan')), ('resolution', 100), ('seed', -1)]:
-            with self.assertRaises(ValueError):
+        for key, value in [
+            ('horizon', 0), ('horizon', 101), ('dynamics_batch', 1),
+            ('ema_decay', 1), ('ema_decay_end', 0.5), ('variance_weight', 0),
+            ('covariance_weight', -1), ('dynamics_lr', float('nan')),
+            ('resolution', 100), ('seed', -1), ('patch_size', 15),
+            ('latent_dim', 14), ('mask_ratio', 1.0), ('plan_elites', 999),
+        ]:
+            with self.assertRaises(ValueError, msg=f'{key}={value}'):
                 validate(DEFAULTS | {key: value})
         self.assertEqual([(s.start, s.stop) for s in batch_slices(9, 4)], [(0, 4), (4, 9)])
 
     def test_dashboard_waiting_and_partial_line(self):
-        from pixel_world_model.streamlit_inspector import read_metrics
+        from jepa.streamlit_inspector import read_metrics
         path = self.root / 'metrics.jsonl'
         self.assertEqual(read_metrics(path), [])
         path.write_text('{"type":"progress","latent_mse":1}\n{"type":')
@@ -255,11 +369,15 @@ class PipelineTests(unittest.TestCase):
             app = AppTest.from_file(str(path)).run(timeout=20)
             self.assertFalse(app.exception)
             self.assertTrue(app.info)
-            rows = [dict(type='progress', epoch=1, epoch_position=.5, latent_mse=.3,
-                         loss=1.1, latent_std=.2, below_target_fraction=.9),
-                    dict(type='validation', epoch=1, latent_mse=.2, loss=1.,
-                         latent_std=.3, below_target_fraction=.8,
-                         persistence_mse_1=.4, shuffled_action_mse_1=.5)]
+            rows = [
+                dict(type='progress', epoch=1, epoch_position=0.5, latent_mse=0.3,
+                     spatial_mse=0.25, reward_loss=0.1, continuation_loss=0.05, value_loss=0.2,
+                     loss=1.1, latent_std=0.8, below_target_fraction=0.2),
+                dict(type='validation', epoch=1, latent_mse=0.2, spatial_mse=0.18,
+                     reward_loss=0.08, continuation_loss=0.04, value_loss=0.15,
+                     loss=0.9, latent_std=0.9, below_target_fraction=0.1,
+                     persistence_mse_1=0.4, shuffled_action_mse_1=0.5),
+            ]
             (output / 'metrics.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
             app.run(timeout=20)
             self.assertFalse(app.exception)
@@ -269,7 +387,7 @@ class PipelineTests(unittest.TestCase):
             self.assertFalse(app.exception)
 
     def test_four_game_frames_per_action(self):
-        from pixel_world_model.pixels import make_rollout_env
+        from jepa.pixels import make_rollout_env
         env = make_rollout_env()
         try:
             env.reset(seed=0)

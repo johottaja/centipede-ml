@@ -10,8 +10,8 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 from core.env import CentipedeEnv
-from pixel_world_model.pixels import make_rollout_env, capture_frame
-from pixel_world_model.runtime import Cancellation, device_for, emit, progress, VERSION
+from jepa.pixels import make_rollout_env, capture_frame
+from jepa.runtime import Cancellation, device_for, emit, progress, VERSION
 
 
 class FrameWriter:
@@ -88,7 +88,7 @@ def _rollout_worker(pipe, target, resolution, limit):
             if command == 'reset':
                 eid, seed = value
                 writer = FrameWriter(target, prefix=f'episode_{eid:06d}_frames')
-                actions, terminals, truncations = [], [], []
+                actions, rewards, terminals, truncations = [], [], [], []
                 obs, _ = env.reset(seed=seed)
                 writer.add(capture_frame(env, resolution))
                 pipe.send(('ok', (obs, None)))
@@ -97,9 +97,10 @@ def _rollout_worker(pipe, target, resolution, limit):
                 reason = 'cancelled'
                 obs = None
                 if command == 'step':
-                    obs, _, terminated, truncated, _ = env.step(value)
+                    obs, reward, terminated, truncated, _ = env.step(value)
                     writer.add(capture_frame(env, resolution))
                     actions.append(value)
+                    rewards.append(float(reward))
                     terminals.append(terminated)
                     truncations.append(truncated)
                     done = terminated or truncated or len(actions) >= limit
@@ -109,7 +110,7 @@ def _rollout_worker(pipe, target, resolution, limit):
                 result = None
                 if done:
                     writer.flush()
-                    result = (eid, writer.shards, actions, terminals, truncations, reason)
+                    result = (eid, writer.shards, actions, rewards, terminals, truncations, reason)
                 pipe.send(('ok', (obs, result)))
     except BaseException:
         try:
@@ -125,7 +126,7 @@ def _rollout_worker(pipe, target, resolution, limit):
 def parallel_episodes(c, target, policy, cancel, report):
     """Batch inference centrally, and simulate/render/write in spawned processes."""
     import multiprocessing as mp
-    from pixel_world_model.policy import greedy_actions
+    from jepa.policy import greedy_actions
     modes = behavior_modes(episode_splits(c['episodes'], c['validation_episodes'], c['seed']), c['seed'])
     context = mp.get_context('spawn')
     workers, active = [], {}
@@ -204,7 +205,7 @@ def parallel_episodes(c, target, policy, cancel, report):
 
 
 def collect(c):
-    from pixel_world_model.policy import load_c51_policy, greedy_action, resolve_policy_model
+    from jepa.policy import load_c51_policy, greedy_action, resolve_policy_model
     target = Path(c['dataset'])
     if target.exists() and any(target.iterdir()):
         raise ValueError('Dataset directory is not empty. Select a new directory to preserve existing data.')
@@ -218,7 +219,7 @@ def collect(c):
     policy = load_c51_policy(policy_path, device)
     writer = FrameWriter(target)
     env = make_rollout_env() if c.get('collection_workers', 1) == 1 else None
-    actions, states, nexts, episode_ids, terminals, truncations = [], [], [], [], [], []
+    actions, rewards, states, nexts, episode_ids, terminals, truncations = [], [], [], [], [], [], []
     episodes = []
     start = time.monotonic()
     seed = c['seed']
@@ -238,7 +239,7 @@ def collect(c):
         if env is None:
             results = parallel_episodes(c, target, policy, cancel, report)
             try:
-                for eid, shards, episode_actions, episode_terminals, episode_truncations, reason in results:
+                for eid, shards, episode_actions, episode_rewards, episode_terminals, episode_truncations, reason in results:
                     if not episode_actions:
                         for shard in shards:
                             (target / shard['file']).unlink()
@@ -250,6 +251,7 @@ def collect(c):
                         writer.count += shard['count']
                     count = len(episode_actions)
                     actions.extend(episode_actions)
+                    rewards.extend(episode_rewards)
                     states.extend(range(first, first + count))
                     nexts.extend(range(first + 1, first + count + 1))
                     episode_ids.extend([len(episodes)] * count)
@@ -278,9 +280,10 @@ def collect(c):
                     action = behavior.choose()
                     if action is None:
                         action = greedy_action(policy, obs)
-                    obs, _, terminated, truncated, _ = env.step(action)
+                    obs, reward, terminated, truncated, _ = env.step(action)
                     nxt = writer.add(capture_frame(env, c['resolution']))
                     actions.append(action)
+                    rewards.append(float(reward))
                     states.append(current)
                     nexts.append(nxt)
                     episode_ids.append(eid)
@@ -313,15 +316,17 @@ def collect(c):
         episodes[-1]['split'] = replacement
         emit('log', text='Partial collection: reassigned the last episode to retain both splits.')
     np.savez(target / 'transitions.npz', actions=np.asarray(actions, dtype=np.int64),
-             states=np.asarray(states, dtype=np.int64), nexts=np.asarray(nexts, dtype=np.int64), episodes=np.asarray(episode_ids, dtype=np.int64),
+             rewards=np.asarray(rewards, dtype=np.float32),
+             states=np.asarray(states, dtype=np.int64), nexts=np.asarray(nexts, dtype=np.int64),
+             episodes=np.asarray(episode_ids, dtype=np.int64),
              terminals=np.asarray(terminals, dtype=bool), truncations=np.asarray(truncations, dtype=bool))
     signature = inspect.signature(CentipedeEnv.__init__)
-    rewards = {k: p.default for k, p in signature.parameters.items() if k.startswith('reward_') or k == 'proximity_distance_tiles'}
+    env_defaults = {k: p.default for k, p in signature.parameters.items() if k.startswith('reward_') or k == 'proximity_distance_tiles'}
     meta = {'version': VERSION, 'id': str(uuid.uuid4()), 'resolution': c['resolution'],
             'frame_stack': 4, 'frame_gap': 4, 'shards': writer.shards, 'episodes': episodes,
-            'policy_model': policy_path, 'environment_defaults': rewards, 'config': c,
+            'policy_model': policy_path, 'environment_defaults': env_defaults, 'config': c,
             'count': len(actions), 'collection_mode': 'mixed_consecutive',
-            'sampling': 'all_transitions', 'cancelled': cancel.cancelled}
+            'sampling': 'all_transitions', 'has_rewards': True, 'cancelled': cancel.cancelled}
     (target / 'manifest.json').write_text(json.dumps(meta, indent=2))
     report()
     emit('done', dataset=str(target), cancelled=cancel.cancelled, played_transitions=len(actions),
@@ -338,6 +343,7 @@ class TransitionDataset(Dataset):
             raise ValueError('Incompatible dataset; recollect with this experiment.')
         with np.load(self.root / 'transitions.npz') as data:
             self.transitions = {key: data[key] for key in data.files}
+        self.has_rewards = 'rewards' in self.transitions
         eligible = np.arange(len(self.transitions['actions']))
         self.sample_indices = np.asarray(eligible, dtype=np.int64)
         if (len(self.sample_indices) == 0 or np.any(np.diff(self.sample_indices) <= 0) or
@@ -384,26 +390,48 @@ class TransitionDataset(Dataset):
 
 class SequenceDataset(TransitionDataset):
     """All starts are eligible; pad at boundaries and mask missing futures."""
-    def __init__(self, root, split=None):
+    def __init__(self, root, split=None, gamma=0.99):
         super().__init__(root, split)
+        self.gamma = float(gamma)
         self.episode_indices = [np.arange(ep['start'], ep['end'], dtype=np.int64)
                                 for ep in self.meta['episodes']
                                 if (split is None or ep['split'] == split) and ep['end'] > ep['start']]
         # Internal terminal flags also bound a window, even in malformed old recordings.
         if np.any((self.transitions['actions'] < 0) | (self.transitions['actions'] >= 10)):
             raise ValueError('Dataset contains actions outside Discrete(10).')
+        self.returns = self._compute_returns() if self.has_rewards else None
+
+    def _compute_returns(self):
+        rewards = self.transitions['rewards']
+        terminals = self.transitions['terminals']
+        returns = np.zeros(len(rewards), dtype=np.float32)
+        for ep in self.meta['episodes']:
+            running = 0.0
+            for idx in range(ep['end'] - 1, ep['start'] - 1, -1):
+                if terminals[idx]:
+                    running = float(rewards[idx])
+                else:
+                    running = float(rewards[idx]) + self.gamma * running
+                returns[idx] = running
+        return returns
 
     def sample_order(self, rng):
         chosen = rng.integers(len(self.episode_indices), size=len(self.indices))
         return np.asarray([rng.choice(self.episode_indices[int(eid)]) for eid in chosen], dtype=np.int64)
 
-    def sequence(self, index, horizon):
+    def sequence_targets(self, index, horizon):
         index = int(index)
         eid = int(self.transitions['episodes'][index])
         end = self.meta['episodes'][eid]['end']
         frames = [self.stack(int(self.transitions['states'][index]), eid)]
         actions = np.zeros(horizon, dtype=np.int64)
         mask = np.zeros(horizon, dtype=np.float32)
+        rewards = np.zeros(horizon, dtype=np.float32)
+        terminals = np.zeros(horizon, dtype=np.float32)
+        returns = np.zeros(horizon + 1, dtype=np.float32)
+        value_mask = np.zeros(horizon, dtype=np.float32)
+        if self.returns is not None:
+            returns[0] = self.returns[index]
         stopped = False
         for step in range(horizon):
             current = index + step
@@ -414,11 +442,32 @@ class SequenceDataset(TransitionDataset):
                 raise ValueError('Dataset episode ranges are inconsistent.')
             frames.append(self.stack(int(self.transitions['nexts'][current]), eid))
             actions[step] = self.transitions['actions'][current]
-            mask[step] = 1
-            stopped = bool(self.transitions['terminals'][current])
-            if 'truncations' in self.transitions:
-                stopped |= bool(self.transitions['truncations'][current])
-        return np.stack(frames), actions, mask
+            mask[step] = 1.0
+            is_terminal = bool(self.transitions['terminals'][current])
+            is_truncated = bool(self.transitions['truncations'][current]) if 'truncations' in self.transitions else False
+            terminals[step] = 1.0 if is_terminal else 0.0
+            if self.has_rewards:
+                rewards[step] = float(self.transitions['rewards'][current])
+                if is_terminal:
+                    returns[step + 1] = 0.0
+                    value_mask[step] = 1.0
+                elif current + 1 < end and not is_truncated:
+                    returns[step + 1] = self.returns[current + 1]
+                    value_mask[step] = 1.0
+            stopped = is_terminal or is_truncated
+        return {
+            'frames': np.stack(frames),
+            'actions': actions,
+            'mask': mask,
+            'rewards': rewards,
+            'terminals': terminals,
+            'returns': returns,
+            'value_mask': value_mask,
+        }
+
+    def sequence(self, index, horizon):
+        sample = self.sequence_targets(index, horizon)
+        return sample['frames'], sample['actions'], sample['mask']
 
     def batch(self, indices, horizon, device):
         rows = [self.sequence(i, horizon) for i in indices]
@@ -427,3 +476,17 @@ class SequenceDataset(TransitionDataset):
         actions = torch.as_tensor(np.stack([row[1] for row in rows]), device=device)
         mask = torch.as_tensor(np.stack([row[2] for row in rows]), device=device)
         return frames, actions, mask
+
+    def training_batch(self, indices, horizon, device):
+        rows = [self.sequence_targets(i, horizon) for i in indices]
+        return {
+            'frames': torch.as_tensor(np.stack([row['frames'] for row in rows]), device=device,
+                                      dtype=torch.float32) / 255.0,
+            'actions': torch.as_tensor(np.stack([row['actions'] for row in rows]), device=device),
+            'mask': torch.as_tensor(np.stack([row['mask'] for row in rows]), device=device),
+            'rewards': torch.as_tensor(np.stack([row['rewards'] for row in rows]), device=device),
+            'terminals': torch.as_tensor(np.stack([row['terminals'] for row in rows]), device=device),
+            'returns': torch.as_tensor(np.stack([row['returns'] for row in rows]), device=device),
+            'value_mask': torch.as_tensor(np.stack([row['value_mask'] for row in rows]), device=device),
+            'has_rewards': self.has_rewards,
+        }

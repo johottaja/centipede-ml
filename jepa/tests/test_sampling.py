@@ -7,8 +7,8 @@ from pathlib import Path
 from unittest.mock import patch
 import numpy as np
 import torch
-from pixel_world_model.config import DEFAULTS
-from pixel_world_model.data import (collect, SequenceDataset, BehaviorPolicy,
+from jepa.config import DEFAULTS
+from jepa.data import (collect, SequenceDataset, BehaviorPolicy,
                                     behavior_modes, episode_splits, parallel_episodes)
 
 
@@ -24,7 +24,7 @@ class FakeEnv:
     def step(self, action):
         self.time += 1
         done = self.time == self.length
-        return np.zeros(1), 0, done and not self.truncate, done and self.truncate, {}
+        return np.zeros(1), 0.25 * self.time, done and not self.truncate, done and self.truncate, {}
 
     def close(self):
         self.closed = True
@@ -43,11 +43,11 @@ class CollectionTests(unittest.TestCase):
 
     def collect_fake(self, c=None, truncate=False):
         env = FakeEnv(truncate=truncate)
-        with patch('pixel_world_model.data.make_rollout_env', return_value=env), \
-             patch('pixel_world_model.data.capture_frame', side_effect=lambda e, r: np.full((r, r), e.time, dtype=np.uint8)), \
-             patch('pixel_world_model.policy.resolve_policy_model', return_value='fake'), \
-             patch('pixel_world_model.policy.load_c51_policy', return_value=object()), \
-             patch('pixel_world_model.policy.greedy_action', return_value=9), \
+        with patch('jepa.data.make_rollout_env', return_value=env), \
+             patch('jepa.data.capture_frame', side_effect=lambda e, r: np.full((r, r), e.time, dtype=np.uint8)), \
+             patch('jepa.policy.resolve_policy_model', return_value='fake'), \
+             patch('jepa.policy.load_c51_policy', return_value=object()), \
+             patch('jepa.policy.greedy_action', return_value=9), \
              contextlib.redirect_stdout(io.StringIO()):
             collect(c or self.c)
         self.assertTrue(env.closed)
@@ -66,6 +66,10 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(len(data), 81)
         self.assertNotIn('sampled_indices', data.transitions)
         self.assertIn('truncations', data.transitions)
+        self.assertIn('rewards', data.transitions)
+        self.assertTrue(data.has_rewards)
+        self.assertTrue(data.meta['has_rewards'])
+        self.assertAlmostEqual(float(data.transitions['rewards'][0]), 0.25, places=6)
         for ep in data.meta['episodes']:
             self.assertIn(ep['behavior'], modes)
             if ep['behavior'] == 'skilled':
@@ -95,7 +99,7 @@ class CollectionTests(unittest.TestCase):
             value = original(env, action)
             cancel.cancelled = True
             return value
-        with patch('pixel_world_model.data.Cancellation', return_value=cancel), \
+        with patch('jepa.data.Cancellation', return_value=cancel), \
              patch.object(FakeEnv, 'step', stop):
             data = self.collect_fake()
         self.assertEqual(len(data), 1)
@@ -118,7 +122,7 @@ class CollectionTests(unittest.TestCase):
         c = self.c | dict(episodes=6, validation_episodes=3, episode_limit=4)
         def run(workers, target):
             target.mkdir()
-            with patch('pixel_world_model.policy.greedy_actions', side_effect=lambda p, obs: np.full(len(obs), 9)):
+            with patch('jepa.policy.greedy_actions', side_effect=lambda p, obs: np.full(len(obs), 9)):
                 rows = list(parallel_episodes(c | dict(collection_workers=workers), target, object(), Cancel(), lambda *_: None))
             return {row[0]: row for row in rows}
         one = run(1, self.root / 'one')

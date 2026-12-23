@@ -1,0 +1,386 @@
+"""Action-Conditioned JEPA training loop with EMA schedule, masking, and exact resume."""
+from __future__ import annotations
+
+import json
+import random
+import time
+import uuid
+from pathlib import Path
+import numpy as np
+import torch
+from torch.utils.tensorboard import SummaryWriter
+
+from jepa.config import validate
+from jepa.data import SequenceDataset
+from jepa.model import ActionConditionedJEPA, ema_decay_schedule, metric_values
+from jepa.runtime import (
+    CHECKPOINT_VERSION,
+    Cancellation,
+    atomic_save,
+    device_for,
+    emit,
+    load_checkpoint,
+    progress,
+)
+
+
+def preprocessing(data) -> dict:
+    return {k: data.meta[k] for k in ('resolution', 'frame_stack', 'frame_gap')}
+
+
+def architecture_from_config(c: dict, resolution: int) -> dict:
+    return {
+        'latent_dim': c['latent_dim'],
+        'img_size': resolution,
+        'patch_size': c['patch_size'],
+        'encoder_depth': c['encoder_depth'],
+        'encoder_heads': c['encoder_heads'],
+        'hidden_width': c['hidden_width'],
+        'blocks': c['blocks'],
+        'spatial_blocks': c['spatial_blocks'],
+        'predictor_heads': c['predictor_heads'],
+    }
+
+
+def load_model(path, device='cpu') -> tuple[ActionConditionedJEPA, dict]:
+    ck = load_checkpoint(path, 'dynamics', device)
+    model = ActionConditionedJEPA(**ck['architecture']).to(device)
+    model.load_state_dict(ck['model'])
+    model.eval()
+    return model, ck
+
+
+def batch_slices(length: int, batch: int):
+    """Merge a singleton tail so variance is measured on at least two windows."""
+    offset = 0
+    while offset < length:
+        end = min(offset + batch, length)
+        if length - end == 1:
+            end = length
+        yield slice(offset, end)
+        offset = end
+
+
+def _weighted_means(sums: dict, weights: dict, device: torch.device) -> dict[str, float]:
+    return metric_values(
+        {key: value / torch.as_tensor(weights[key], device=device).clamp_min(1) for key, value in sums.items()}
+    )
+
+
+def _accumulate_metrics(sums: dict, weights: dict, metrics: dict, mask_sum, window_count: int) -> None:
+    step_weighted = {'latent_mse', 'reward_loss', 'continuation_loss'}
+    for key, value in metrics.items():
+        weight = mask_sum if key in step_weighted else window_count
+        sums[key] = sums.get(key, 0.0) + value * weight
+        weights[key] = weights.get(key, 0.0) + weight
+
+
+def _evaluate(model: ActionConditionedJEPA, validation: SequenceDataset, c: dict, device: torch.device, cancel: Cancellation):
+    model.eval()
+    sums, weights, rollout_sums = {}, {}, {}
+    count = 0
+    val_start = time.monotonic()
+    val_mask_rng = torch.Generator()
+    val_mask_rng.manual_seed(c['seed'] + 100003)
+    eval_horizon = max(15, c['horizon'])
+
+    with torch.no_grad():
+        for section in batch_slices(len(validation), c['dynamics_batch']):
+            if cancel.cancelled:
+                return None
+            selected = validation.indices[section]
+            batch = validation.training_batch(selected, eval_horizon, device)
+            frames = batch['frames']
+            actions = batch['actions']
+            mask = batch['mask']
+            h = c['horizon']
+
+            initial = model.encode(frames[:, 0])
+            initial_target = (
+                model.encode_target(frames[:, 0]) if (c['mask_ratio'] > 0 and c['spatial_weight'] > 0) else None
+            )
+            targets = model.future_targets(frames)
+
+            loss, metrics = model.objective(
+                frames[:, :h + 1],
+                actions[:, :h],
+                mask[:, :h],
+                c['variance_weight'],
+                c['covariance_weight'],
+                c['std_target'],
+                mask_ratio=c['mask_ratio'],
+                mask_blocks=c['mask_blocks'],
+                spatial_weight=c['spatial_weight'],
+                task_weight=c['task_weight'],
+                rewards=batch['rewards'][:, :h],
+                terminals=batch['terminals'][:, :h],
+                returns=batch['returns'][:, :h + 1],
+                value_mask=batch['value_mask'][:, :h],
+                has_rewards=batch['has_rewards'],
+                mask_generator=val_mask_rng,
+                embeddings=(initial, initial_target, targets[:, :h]),
+                tensor_metrics=True,
+            )
+            _accumulate_metrics(sums, weights, {'loss': loss.detach(), **metrics}, mask[:, :h].sum(), len(selected))
+
+            rollout = model.rollout_metrics(
+                frames[:, :16], actions[:, :15], mask[:, :15], (initial, targets[:, :15]), True
+            )
+            for key, (value, weight) in rollout.items():
+                old_value, old_weight = rollout_sums.get(key, (0.0, 0.0))
+                rollout_sums[key] = (old_value + value, old_weight + weight)
+
+            count += len(selected)
+            progress(val_start, count, len(validation), phase='validation')
+
+    combined = _weighted_means(sums, weights, device)
+    rollout_means = metric_values(
+        {key: value / torch.as_tensor(weight, device=device).clamp_min(1) for key, (value, weight) in rollout_sums.items()}
+    )
+    combined.update(rollout_means)
+    if not all(np.isfinite(value) for value in combined.values()):
+        raise ValueError('Non-finite validation metrics.')
+    return combined
+
+
+def train(c: dict, stage: str = 'dynamics') -> None:
+    if stage != 'dynamics':
+        raise ValueError('Only joint JEPA dynamics training is supported.')
+    validate(c, 'train-dynamics')
+    cancel = Cancellation()
+    random.seed(c['seed'])
+    np.random.seed(c['seed'])
+    torch.manual_seed(c['seed'])
+    device = device_for(c['device'])
+    emit('device', device=str(device))
+
+    training = SequenceDataset(c['dataset'], 'train')
+    validation = SequenceDataset(c['dataset'], 'validation')
+    if len(training) < 2 or not len(validation):
+        raise ValueError('Need at least two training transitions and one validation transition.')
+    if not training.has_rewards:
+        emit('log', text='Dataset has no stored rewards; JEPA + continuation head will train, '
+                         'while reward/value heads stay inactive until recollected with rewards.')
+
+    arch = architecture_from_config(c, training.meta['resolution'])
+    model = ActionConditionedJEPA(**arch).to(device)
+    parameters = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(parameters, lr=c['dynamics_lr'], weight_decay=1e-4)
+
+    rng = np.random.default_rng(c['seed'])
+    mask_rng = torch.Generator()
+    mask_rng.manual_seed(c['seed'] + 17)
+
+    epoch = cursor = updates = 0
+    order = None
+    best = float('inf')
+    train_sums, train_weights, train_count, history = {}, {}, 0, []
+    run_id = str(uuid.uuid4())
+    resume = c['dynamics_resume']
+
+    if resume:
+        ck = load_checkpoint(resume, 'dynamics', device)
+        run_id = ck['run_id']
+        if (
+            ck['architecture'] != arch
+            or ck['dataset_id'] != training.meta['id']
+            or ck['preprocessing'] != preprocessing(training)
+        ):
+            raise ValueError('Resume requires the original architecture, dataset, and preprocessing.')
+        locked = (
+            'dynamics_batch', 'horizon', 'ema_decay', 'ema_decay_end',
+            'mask_ratio', 'mask_blocks', 'spatial_weight', 'task_weight',
+            'variance_weight', 'covariance_weight', 'std_target', 'seed',
+        )
+        if any(ck['config'].get(key) != c[key] for key in locked):
+            raise ValueError('Resume requires unchanged batch, horizon, masking, EMA, regularization, and seed.')
+        model.load_state_dict(ck['model'])
+        optimizer.load_state_dict(ck['optimizer'])
+        for group in optimizer.param_groups:
+            group['lr'] = c['dynamics_lr']
+        epoch, cursor, updates, best, order = (ck[k] for k in ('epoch', 'cursor', 'updates', 'best', 'order'))
+        if epoch > c['dynamics_epochs'] or (epoch == c['dynamics_epochs'] and cursor):
+            raise ValueError('Increase the total epoch budget to resume this checkpoint.')
+        rng.bit_generator.state = ck['numpy_rng']
+        torch.set_rng_state(ck['torch_rng'].cpu())
+        if ck.get('mask_rng') is not None:
+            mask_rng.set_state(ck['mask_rng'].cpu())
+        if device.type == 'cuda' and ck.get('cuda_rng') is not None:
+            torch.cuda.set_rng_state_all([state.cpu() for state in ck['cuda_rng']])
+        if device.type == 'mps' and ck.get('mps_rng') is not None:
+            torch.mps.set_rng_state(ck['mps_rng'].cpu())
+        train_sums, train_weights, train_count, history = (
+            ck[k] for k in ('train_sums', 'train_weights', 'train_count', 'history')
+        )
+
+    output = Path(c['dynamics_output'])
+    if (
+        training.root.resolve().is_relative_to(output.resolve())
+        or Path(__file__).resolve().is_relative_to(output.resolve())
+    ):
+        raise ValueError('Run output must not contain the dataset or experiment source directory.')
+    if output.exists() and any(output.iterdir()) and not resume:
+        archived = output.with_name(f'{output.name}-previous-{time.time_ns()}')
+        output.rename(archived)
+        emit('log', text=f'Preserved previous run at {archived}')
+    if resume and (output / 'current.pt').exists():
+        existing = load_checkpoint(output / 'current.pt', 'dynamics', 'cpu')
+        if existing['run_id'] != run_id:
+            raise ValueError('Output belongs to another run; choose an empty output directory.')
+    output.mkdir(parents=True, exist_ok=True)
+    (output / 'run_config.json').write_text(json.dumps(c, indent=2) + '\n')
+    (output / 'metrics.jsonl').write_text(''.join(json.dumps(item) + '\n' for item in history))
+
+    def checkpoint(name: str) -> None:
+        atomic_save(
+            {
+                'version': CHECKPOINT_VERSION,
+                'stage': 'dynamics',
+                'model': model.state_dict(),
+                'optimizer': optimizer.state_dict(),
+                'architecture': arch,
+                'run_id': run_id,
+                'dataset_id': training.meta['id'],
+                'preprocessing': preprocessing(training),
+                'has_rewards': training.has_rewards,
+                'config': c,
+                'epoch': epoch,
+                'cursor': cursor,
+                'updates': updates,
+                'best': best,
+                'order': order,
+                'train_sums': metric_values(train_sums),
+                'train_weights': metric_values(train_weights),
+                'train_count': train_count,
+                'history': history,
+                'numpy_rng': rng.bit_generator.state,
+                'torch_rng': torch.get_rng_state(),
+                'mask_rng': mask_rng.get_state(),
+                'cuda_rng': torch.cuda.get_rng_state_all() if device.type == 'cuda' else None,
+                'mps_rng': torch.mps.get_rng_state() if device.type == 'mps' else None,
+            },
+            output / name,
+        )
+        emit('checkpoint', path=str(output / name), epoch=epoch, updates=updates)
+
+    start = time.monotonic()
+    total = c['dynamics_epochs'] * len(training)
+    updates_per_epoch = sum(1 for _ in batch_slices(len(training), c['dynamics_batch']))
+    total_updates = max(c['dynamics_epochs'] * updates_per_epoch, 1)
+    initial_progress = epoch * len(training) + cursor
+
+    with SummaryWriter(
+        str(output / 'tensorboard'),
+        flush_secs=10,
+        purge_step=updates + 1 if resume else None,
+    ) as writer:
+        def record(kind: str, metrics: dict, **fields) -> None:
+            event = {'type': kind, 'updates': updates, **fields, **metrics}
+            history.append(event)
+            with (output / 'metrics.jsonl').open('a') as log:
+                log.write(json.dumps(event) + '\n')
+            split = 'validation' if kind == 'validation' else 'train'
+            for key, value in metrics.items():
+                writer.add_scalar(f'{key}/{split}', value, updates)
+            emit(kind, **{k: v for k, v in event.items() if k != 'type'})
+
+        writer.add_text('run/config', json.dumps(c, indent=2), updates)
+        emit('start', stage='dynamics', total=total)
+        for event in history:
+            emit('history', event=event)
+        last_report = time.monotonic()
+
+        while epoch < c['dynamics_epochs'] and not cancel.cancelled:
+            if order is None:
+                order = training.sample_order(rng)
+                train_sums, train_weights, train_count = {}, {}, 0
+            model.train()
+            for section in batch_slices(len(order) - cursor, c['dynamics_batch']):
+                if cancel.cancelled:
+                    break
+                count = section.stop - section.start
+                selected = order[cursor:cursor + count]
+                batch = training.training_batch(selected, c['horizon'], device)
+                optimizer.zero_grad(set_to_none=True)
+                loss, metrics = model.objective(
+                    batch['frames'],
+                    batch['actions'],
+                    batch['mask'],
+                    c['variance_weight'],
+                    c['covariance_weight'],
+                    c['std_target'],
+                    mask_ratio=c['mask_ratio'],
+                    mask_blocks=c['mask_blocks'],
+                    spatial_weight=c['spatial_weight'],
+                    task_weight=c['task_weight'],
+                    rewards=batch['rewards'],
+                    terminals=batch['terminals'],
+                    returns=batch['returns'],
+                    value_mask=batch['value_mask'],
+                    has_rewards=batch['has_rewards'],
+                    mask_generator=mask_rng,
+                    tensor_metrics=True,
+                )
+                if not torch.isfinite(loss):
+                    raise ValueError('Non-finite objective; inspect data or lower the learning rate.')
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(parameters, 10, error_if_nonfinite=True)
+                optimizer.step()
+
+                current_ema = ema_decay_schedule(updates, total_updates, c['ema_decay'], c['ema_decay_end'])
+                model.update_target(current_ema)
+                cursor += count
+                updates += 1
+                train_count += count
+                _accumulate_metrics(
+                    train_sums, train_weights, {'loss': loss.detach(), **metrics}, batch['mask'].sum(), count
+                )
+
+                if updates % 10 == 0 or cursor == len(order) or time.monotonic() - last_report >= 2:
+                    running = _weighted_means(train_sums, train_weights, device)
+                    current = epoch * len(training) + cursor
+                    elapsed = time.monotonic() - start
+                    record(
+                        'progress',
+                        running,
+                        current=current,
+                        total=total,
+                        phase='dynamics',
+                        epoch=epoch + 1,
+                        epoch_position=current / len(training),
+                        ema_decay=current_ema,
+                        elapsed=elapsed,
+                        eta=elapsed / max(current - initial_progress, 1) * (total - current),
+                        steps_per_sec=(current - initial_progress) / max(elapsed, 1e-6),
+                    )
+                    writer.flush()
+                    last_report = time.monotonic()
+                del batch, loss
+
+            if cancel.cancelled:
+                break
+
+            val_metrics = _evaluate(model, validation, c, device, cancel)
+            if val_metrics is None or cancel.cancelled:
+                break
+            epoch += 1
+            cursor = 0
+            order = None
+            record('validation', val_metrics, epoch=epoch)
+            if val_metrics['latent_mse'] < best:
+                best = val_metrics['latent_mse']
+                checkpoint('best.pt')
+            if epoch % c['checkpoint_frequency'] == 0:
+                checkpoint(f'epoch_{epoch:04d}.pt')
+            checkpoint('current.pt')
+            writer.flush()
+
+        checkpoint('cancelled.pt' if cancel.cancelled else 'final.pt')
+        checkpoint('current.pt')
+        writer.flush()
+        emit('done', cancelled=cancel.cancelled, elapsed=time.monotonic() - start, epoch=epoch)
+
+
+if __name__ == '__main__':
+    from jepa.cli import main
+    raise SystemExit(main())
