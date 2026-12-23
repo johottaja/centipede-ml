@@ -1,6 +1,8 @@
 """Mixed-policy collection, boundary flags, and worker-count reproducibility."""
 import contextlib
 import io
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,8 +10,10 @@ from unittest.mock import patch
 import numpy as np
 import torch
 from jepa.config import DEFAULTS
-from jepa.data import (collect, SequenceDataset, BehaviorPolicy,
+from jepa.data import (collect, FrameWriter, SequenceDataset, BehaviorPolicy,
                                     behavior_modes, episode_splits, parallel_episodes)
+from jepa.pixels import UNIT_REWARD_KWARGS, make_rollout_env
+from jepa.runtime import VERSION
 
 
 class FakeEnv:
@@ -75,7 +79,20 @@ class CollectionTests(unittest.TestCase):
             if ep['behavior'] == 'skilled':
                 self.assertTrue(np.all(data.transitions['actions'][ep['start']:ep['end']] == 9))
             self.assertEqual(ep['ended_by'], 'terminal')
+        self.assertEqual(data.meta['environment_defaults'], UNIT_REWARD_KWARGS)
         self.assertEqual(data.sequence(8, 5)[2].tolist(), [1, 0, 0, 0, 0])
+
+    def test_rollout_env_uses_unit_scaled_rewards(self):
+        env = make_rollout_env()
+        try:
+            for key, expected in UNIT_REWARD_KWARGS.items():
+                self.assertEqual(getattr(env._engine, key), expected, key)
+            env.reset(seed=0)
+            _, reward, terminated, truncated, _ = env.step(0)
+            self.assertFalse(terminated or truncated)
+            self.assertEqual(reward, 0.0)
+        finally:
+            env.close()
 
     def test_truncation_separate_from_terminal(self):
         data = self.collect_fake(truncate=True)
@@ -105,6 +122,105 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(len(data), 1)
         self.assertTrue(data.meta['cancelled'])
         self.assertEqual(data.meta['episodes'][0]['ended_by'], 'cancelled')
+        self.assertTrue(bool(data.transitions['truncations'][-1]))
+
+    def test_parallel_cancel_sets_truncation_and_restores_env(self):
+        class Cancel:
+            cancelled = False
+
+        cancel = Cancel()
+        c = self.c | dict(episodes=4, validation_episodes=1, collection_workers=2, episode_limit=10)
+        target = self.root / 'parallel_cancel'
+        target.mkdir()
+        calls = 0
+
+        def fake_greedy(_policy, obs):
+            nonlocal calls
+            calls += 1
+            if calls >= 1:
+                cancel.cancelled = True
+            return np.full(len(obs), 9)
+
+        prev_omp = os.environ.get('OMP_NUM_THREADS')
+        with patch('jepa.policy.greedy_actions', side_effect=fake_greedy):
+            rows = list(parallel_episodes(c, target, object(), cancel, lambda *_: None))
+        self.assertEqual(os.environ.get('OMP_NUM_THREADS'), prev_omp)
+        nonempty = [row for row in rows if row[2]]
+        self.assertTrue(nonempty)
+        for _eid, _shards, _acts, _rews, terms, truncs, reason in nonempty:
+            if not terms[-1]:
+                self.assertTrue(truncs[-1], reason)
+
+    def test_truncated_return_validity_masks_short_and_tail_transitions(self):
+        root = self.root / 'trunc_returns'
+        root.mkdir()
+        writer = FrameWriter(root, shard_size=128)
+        episodes = []
+        states, nexts, actions, rewards, ids, terms, truncs = [], [], [], [], [], [], []
+        # Ep 0: terminal length 10; Ep 1: short truncated length 10; Ep 2: long truncated length 60.
+        specs = [
+            ('train', 10, True, False),
+            ('train', 10, False, True),
+            ('validation', 60, False, True),
+        ]
+        for eid, (split, length, end_term, end_trunc) in enumerate(specs):
+            first = writer.count
+            for _ in range(length + 1):
+                writer.add(np.zeros((64, 64), dtype=np.uint8))
+            begin = len(states)
+            for t in range(length):
+                states.append(first + t)
+                nexts.append(first + t + 1)
+                actions.append(t % 10)
+                rewards.append(1.0)
+                ids.append(eid)
+                terms.append(end_term and t == length - 1)
+                truncs.append(end_trunc and t == length - 1)
+            episodes.append(dict(first_frame=first, start=begin, end=len(states), split=split))
+        writer.flush()
+        np.savez(
+            root / 'transitions.npz',
+            states=np.asarray(states, dtype=np.int64),
+            nexts=np.asarray(nexts, dtype=np.int64),
+            actions=np.asarray(actions, dtype=np.int64),
+            rewards=np.asarray(rewards, dtype=np.float32),
+            episodes=np.asarray(ids, dtype=np.int64),
+            terminals=np.asarray(terms, dtype=bool),
+            truncations=np.asarray(truncs, dtype=bool),
+        )
+        meta = dict(
+            version=VERSION, id='trunc-test', resolution=64, frame_stack=4, frame_gap=4,
+            shards=writer.shards, episodes=episodes, count=len(states), has_rewards=True,
+        )
+        (root / 'manifest.json').write_text(json.dumps(meta))
+
+        ds = SequenceDataset(root, gamma=0.9)
+        # Ep 0 (terminal, 0..9): every transition valid.
+        self.assertTrue(ds.return_valid[0:10].all())
+        s0 = ds.sequence_targets(8, 3)
+        self.assertEqual(float(s0['v0_mask']), 1.0)
+        self.assertEqual(s0['value_mask'].tolist(), [1.0, 1.0, 0.0])
+
+        # Ep 1 (short truncated, 10..19): 0.9**10 > 0.01, so all biased and masked out.
+        self.assertFalse(ds.return_valid[10:20].any())
+        s1 = ds.sequence_targets(10, 3)
+        self.assertEqual(float(s1['v0_mask']), 0.0)
+        self.assertEqual(s1['value_mask'].tolist(), [0.0, 0.0, 0.0])
+
+        # Ep 2 (long truncated, 20..79): 0.9**44 <= 0.01 < 0.9**43.
+        # Valid iff 80 - idx >= 44, i.e., idx <= 36.
+        self.assertTrue(ds.return_valid[20:37].all())
+        self.assertFalse(ds.return_valid[37:80].any())
+        s_early = ds.sequence_targets(20, 3)
+        self.assertEqual(float(s_early['v0_mask']), 1.0)
+        self.assertEqual(s_early['value_mask'].tolist(), [1.0, 1.0, 1.0])
+        s_boundary = ds.sequence_targets(35, 3)
+        # current=35 -> next=36 (valid), current=36 -> next=37 (invalid), current=37 -> next=38 (invalid)
+        self.assertEqual(float(s_boundary['v0_mask']), 1.0)
+        self.assertEqual(s_boundary['value_mask'].tolist(), [1.0, 0.0, 0.0])
+        s_tail = ds.sequence_targets(75, 3)
+        self.assertEqual(float(s_tail['v0_mask']), 0.0)
+        self.assertEqual(s_tail['value_mask'].tolist(), [0.0, 0.0, 0.0])
 
     def test_persistent_random_reproducible_and_holds(self):
         policies = [BehaviorPolicy('persistent_random', 3, 7, .3, 8) for _ in range(2)]

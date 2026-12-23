@@ -1,21 +1,33 @@
 """Focused unit tests for every vital JEPA module and the latent CEM planner."""
 import unittest
+from unittest.mock import patch
 import numpy as np
 import torch
 
+from core.game import (
+    ACTION_DOWN,
+    ACTION_LEFT,
+    ACTION_NOOP,
+    ACTION_RIGHT,
+    ACTION_UP,
+    decode_action,
+)
 from jepa.model import (
     ActionConditionedJEPA,
     ActionDynamicsPredictor,
+    AttentionPool,
     CategoricalCEMPlanner,
     PatchViTEncoder,
     SpatialJEPAPredictor,
+    TaskHeads,
     build_2d_sincos_pos_embed,
+    compute_task_losses,
     ema_decay_schedule,
     patch_vicreg_loss,
     sample_block_masks,
 )
-from jepa.pixels import make_rollout_env
-from jepa.play import FrameStackBuffer, evaluate_episode
+from jepa.pixels import make_rollout_env, resize_grayscale
+from jepa.play import ACTION_LABELS, FrameStackBuffer, evaluate_episode
 
 
 class _StubHeads:
@@ -91,6 +103,22 @@ class JEPAComponentTests(unittest.TestCase):
         for bad in (dict(mask_ratio=0.0), dict(mask_ratio=1.0), dict(num_blocks=0)):
             with self.assertRaises(ValueError):
                 sample_block_masks(2, 4, 4, **bad)
+
+        # Verify vectorized masking across varied ratios, block counts, and MPS if available.
+        for ratio in (0.1, 0.5, 0.9):
+            m = sample_block_masks(8, 8, 8, mask_ratio=ratio, num_blocks=2, generator=torch.Generator().manual_seed(1))
+            n_tgt = max(1, min(63, int(round(64 * ratio))))
+            self.assertEqual(m.target_indices.shape, (8, n_tgt))
+            self.assertEqual(m.context_indices.shape, (8, 64 - n_tgt))
+            for b in range(8):
+                self.assertTrue(torch.equal(m.target_indices[b], m.target_indices[b].sort().values))
+                self.assertTrue(torch.equal(m.context_indices[b], m.context_indices[b].sort().values))
+        if torch.backends.mps.is_available():
+            m_mps = sample_block_masks(4, 8, 8, mask_ratio=0.5, num_blocks=4, device='mps')
+            self.assertEqual(m_mps.context_indices.device.type, 'mps')
+            self.assertEqual(m_mps.target_indices.device.type, 'mps')
+            self.assertEqual(m_mps.context_indices.shape, (4, 32))
+            self.assertEqual(m_mps.target_indices.shape, (4, 32))
 
     def test_patch_vit_encoder_sizes_and_zero_masked_pixel_leakage(self):
         with torch.no_grad():
@@ -244,6 +272,242 @@ class JEPAComponentTests(unittest.TestCase):
                 self.assertIn(key, summary)
         finally:
             env.close()
+
+    def test_attention_pool_and_objective_bf16_autocast(self):
+        devices = [torch.device('cpu')]
+        if torch.backends.mps.is_available():
+            devices.append(torch.device('mps'))
+        for device in devices:
+            pool = AttentionPool(16).to(device)
+            z = torch.randn(3, 16, 16, device=device)
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
+                pooled = pool(z)
+            self.assertEqual(pooled.shape, (3, 16))
+            self.assertTrue(torch.isfinite(pooled).all())
+
+            model = ActionConditionedJEPA(
+                latent_dim=16, img_size=64, patch_size=16, encoder_depth=1, encoder_heads=2,
+                hidden_width=16, blocks=1, spatial_blocks=1, predictor_heads=2,
+            ).to(device)
+            frames = torch.rand(3, 4, 4, 64, 64, device=device)
+            actions = torch.randint(10, (3, 3), device=device)
+            mask = torch.ones(3, 3, device=device)
+            rewards = torch.randn(3, 3, device=device)
+            terminals = torch.zeros(3, 3, device=device)
+            returns = torch.randn(3, 4, device=device)
+            v0_mask = torch.ones(3, device=device)
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
+                loss, metrics = model.objective(
+                    frames, actions, mask,
+                    rewards=rewards, terminals=terminals, returns=returns, v0_mask=v0_mask,
+                    has_rewards=True,
+                )
+            loss.backward()
+            self.assertTrue(torch.isfinite(loss))
+            self.assertTrue(all(np.isfinite(v) for v in metrics.values()))
+
+    def test_encode_target_matches_encoder_space(self):
+        model = ActionConditionedJEPA(
+            latent_dim=16, img_size=64, patch_size=16, encoder_depth=1, encoder_heads=2,
+            hidden_width=16, blocks=1, spatial_blocks=1, predictor_heads=2,
+        ).eval()
+        with torch.no_grad():
+            model.encoder.norm.weight.fill_(3.5)
+            model.encoder.norm.bias.fill_(-1.25)
+            model.target_encoder.norm.weight.fill_(3.5)
+            model.target_encoder.norm.bias.fill_(-1.25)
+            frames = torch.rand(2, 4, 64, 64)
+            z_online = model.encode(frames)
+            z_target = model.encode_target(frames)
+        torch.testing.assert_close(z_online, z_target)
+
+    def test_encode_all_targets_single_pass_and_chunking(self):
+        model = ActionConditionedJEPA(
+            latent_dim=16, img_size=64, patch_size=16, encoder_depth=1, encoder_heads=2,
+            hidden_width=16, blocks=1, spatial_blocks=1, predictor_heads=2,
+        ).eval()
+        frames = torch.rand(3, 5, 4, 64, 64)
+        actions = torch.randint(10, (3, 4))
+        mask = torch.ones(3, 4)
+
+        with patch.object(model.target_encoder, 'forward', wraps=model.target_encoder.forward) as spy:
+            model.objective(frames, actions, mask, mask_ratio=0.5, spatial_weight=1.0)
+            self.assertEqual(spy.call_count, 1)
+
+        unchunked = model.encode_all_targets(frames, max_chunk=2048)
+        chunked = model.encode_all_targets(frames, max_chunk=4)
+        torch.testing.assert_close(unchunked, chunked)
+
+    def test_task_heads_summarize_reused_and_branchless_v0_mask(self):
+        heads = TaskHeads(embed_dim=16, hidden_dim=16, num_actions=10)
+        z0 = torch.randn(3, 16, 16)
+        rolled = torch.randn(3, 4, 16, 16)
+        actions = torch.randint(10, (3, 4))
+        mask = torch.ones(3, 4)
+        rewards = torch.randn(3, 4)
+        terminals = torch.zeros(3, 4)
+        returns = torch.randn(3, 5)
+
+        with patch.object(heads, 'summarize', wraps=heads.summarize) as spy:
+            compute_task_losses(
+                heads, z0, rolled, actions, mask,
+                rewards=rewards, terminals=terminals, returns=returns, has_rewards=True,
+            )
+            self.assertEqual(spy.call_count, 2)
+
+        # Branchless zero-mask behavior for v0_mask and value_mask.
+        out_none = compute_task_losses(
+            heads, z0, rolled, actions, mask,
+            returns=returns, value_mask=torch.zeros(3, 4), v0_mask=torch.zeros(3), has_rewards=True,
+        )
+        self.assertEqual(out_none['value_loss'].item(), 0.0)
+        out_none['task_loss'].backward()
+
+        # v0_mask=0, value_mask=1: insensitive to returns[:, 0].
+        returns_alt = returns.clone()
+        returns_alt[:, 0] = 999.0
+        out_vh_a = compute_task_losses(
+            heads, z0, rolled, actions, mask,
+            returns=returns, value_mask=mask, v0_mask=torch.zeros(3), has_rewards=True,
+        )
+        out_vh_b = compute_task_losses(
+            heads, z0, rolled, actions, mask,
+            returns=returns_alt, value_mask=mask, v0_mask=torch.zeros(3), has_rewards=True,
+        )
+        torch.testing.assert_close(out_vh_a['value_loss'], out_vh_b['value_loss'])
+
+        # v0_mask=1, value_mask=0: insensitive to returns[:, 1:].
+        returns_alt2 = returns.clone()
+        returns_alt2[:, 1:] = -999.0
+        out_v0_a = compute_task_losses(
+            heads, z0, rolled, actions, mask,
+            returns=returns, value_mask=torch.zeros(3, 4), v0_mask=torch.ones(3), has_rewards=True,
+        )
+        out_v0_b = compute_task_losses(
+            heads, z0, rolled, actions, mask,
+            returns=returns_alt2, value_mask=torch.zeros(3, 4), v0_mask=torch.ones(3), has_rewards=True,
+        )
+        torch.testing.assert_close(out_v0_a['value_loss'], out_v0_b['value_loss'])
+
+        # Planner batches summarize() once across the full horizon per CEM iteration.
+        model = ActionConditionedJEPA(
+            latent_dim=16, img_size=64, patch_size=16, encoder_depth=1, encoder_heads=2,
+            hidden_width=16, blocks=1, spatial_blocks=1, predictor_heads=2,
+        ).eval()
+        planner = CategoricalCEMPlanner(
+            model, horizon=4, num_samples=16, num_elites=4, iterations=1, use_reward=True, seed=0
+        )
+        with patch.object(model.heads, 'summarize', wraps=model.heads.summarize) as spy:
+            planner.plan(torch.rand(4, 64, 64))
+            self.assertEqual(spy.call_count, 1)
+
+    def test_cem_planner_batched_evaluate_candidates_matches_reference(self):
+        torch.manual_seed(123)
+        model = ActionConditionedJEPA(
+            latent_dim=16, img_size=64, patch_size=16, encoder_depth=1, encoder_heads=2,
+            hidden_width=16, blocks=1, spatial_blocks=1, predictor_heads=2,
+        ).eval()
+        z0 = model.encode(torch.rand(1, 4, 64, 64))
+
+        def reference_eval(
+            candidates: torch.Tensor, horizon: int, gamma: float, survival_bonus: float, use_reward: bool
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            batch = candidates.shape[0]
+            device = z0.device
+            z = z0.expand(batch, -1, -1)
+            discount = torch.ones(batch, device=device, dtype=torch.float32)
+            survival = torch.ones(batch, device=device, dtype=torch.float32)
+            total = torch.zeros(batch, device=device, dtype=torch.float32)
+            eff_bonus = survival_bonus if use_reward else max(survival_bonus, 1.0)
+            for step in range(horizon):
+                action = candidates[:, step]
+                z = model.predict_next(z, action)
+                c_prob = torch.sigmoid(model.heads.predict_continuation_logit(z)).float()
+                if use_reward:
+                    r_hat = model.heads.predict_reward(z, action).float()
+                else:
+                    r_hat = torch.zeros(batch, device=device, dtype=torch.float32)
+                total = total + discount * (r_hat + eff_bonus * c_prob)
+                survival = survival * c_prob
+                discount = discount * gamma * c_prob
+            if use_reward:
+                total = total + discount * model.heads.predict_value(z).float()
+            return total, survival
+
+        gamma = 0.95
+        survival_bonus = 0.35
+        for horizon in (1, 5):
+            # Mirror _sample_candidates' transposed (non-contiguous) (K, H) layout.
+            candidates = torch.randint(0, 10, (horizon, 12)).T
+            for use_reward in (True, False):
+                planner = CategoricalCEMPlanner(
+                    model,
+                    horizon=horizon,
+                    num_samples=12,
+                    num_elites=4,
+                    iterations=1,
+                    gamma=gamma,
+                    survival_bonus=survival_bonus,
+                    use_reward=use_reward,
+                    seed=0,
+                )
+                with patch.object(model.heads, 'summarize', wraps=model.heads.summarize) as spy:
+                    got_scores, got_surv = planner._evaluate_candidates(z0, candidates)
+                    self.assertEqual(spy.call_count, 1)
+                with torch.inference_mode():
+                    ref_scores, ref_surv = reference_eval(candidates, horizon, gamma, survival_bonus, use_reward)
+                torch.testing.assert_close(got_scores, ref_scores, atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(got_surv, ref_surv, atol=1e-5, rtol=1e-5)
+
+    def test_cem_planner_bf16_and_uint8_inputs(self):
+        devices = [torch.device('cpu')]
+        if torch.backends.mps.is_available():
+            devices.append(torch.device('mps'))
+        for device in devices:
+            model = ActionConditionedJEPA(
+                latent_dim=16, img_size=64, patch_size=16, encoder_depth=1, encoder_heads=2,
+                hidden_width=16, blocks=1, spatial_blocks=1, predictor_heads=2,
+            ).to(device).eval()
+            planner = CategoricalCEMPlanner(
+                model, horizon=3, num_samples=16, num_elites=4, iterations=2, use_reward=True, seed=7
+            )
+            u8 = torch.randint(0, 256, (4, 64, 64), dtype=torch.uint8)
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
+                res = planner.plan(u8)
+            self.assertIsInstance(res.action, int)
+            self.assertTrue(0 <= res.action < 10)
+            self.assertIsInstance(res.expected_return, float)
+            self.assertIsInstance(res.survival_prob, float)
+            self.assertTrue(np.isfinite(res.expected_return))
+            self.assertTrue(np.isfinite(res.survival_prob))
+            self.assertEqual(res.action_probs.dtype, np.float32)
+            self.assertEqual(res.action_probs.shape, (10,))
+
+    def test_action_labels_match_game_decode_action(self):
+        self.assertEqual(len(ACTION_LABELS), 10)
+        move_names = {
+            ACTION_NOOP: ('NOOP', 'FIRE'),
+            ACTION_LEFT: ('LEFT', 'L+F'),
+            ACTION_RIGHT: ('RIGHT', 'R+F'),
+            ACTION_UP: ('UP', 'U+F'),
+            ACTION_DOWN: ('DOWN', 'D+F'),
+        }
+        for action in range(10):
+            move, fire = decode_action(action)
+            expected = move_names[move][1 if fire else 0]
+            self.assertEqual(ACTION_LABELS[action], expected, f'action={action}')
+
+    def test_resize_grayscale_matches_luma_formula(self):
+        rng = np.random.default_rng(123)
+        rgb = rng.integers(0, 256, size=(120, 100, 3), dtype=np.uint8)
+        got = resize_grayscale(rgb, resolution=64)
+        self.assertEqual(got.shape, (64, 64))
+        self.assertEqual(got.dtype, np.uint8)
+        ref_gray = np.rint(rgb.astype(np.float32) @ np.array([0.299, 0.587, 0.114], dtype=np.float32))
+        ref = torch.nn.functional.interpolate(
+            torch.from_numpy(ref_gray)[None, None], (64, 64), mode='area'
+        )[0, 0].numpy().round().clip(0, 255).astype(np.uint8)
+        np.testing.assert_array_equal(got, ref)
 
 
 if __name__ == '__main__':

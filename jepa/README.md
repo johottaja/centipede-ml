@@ -39,10 +39,11 @@ Collects balanced skilled C51, 30%-exploratory C51, and persistent random episod
 ```sh
 uv run python -m jepa train-jepa \
   --dataset jepa/data/jepa_v2 \
-  --dynamics-output jepa/checkpoints/jepa
+  --dynamics-output jepa/checkpoints/jepa \
+  --precision auto --data-workers 4 --shard-cache-size 1024
 ```
 
-(`train-dynamics` is kept as an alias for `train-jepa`.)
+(`train-dynamics` is kept as an alias for `train-jepa`. Add `--preload-dataset` to cache all `uint8` frames in shared RAM, and `--compile` on CUDA to compile ViT/predictor submodules with `torch.compile`. Mixed precision `--precision auto` defaults to `bf16` on CUDA/MPS and `fp32` on CPU.)
 
 Training jointly optimizes:
 * **Temporal action-conditioned JEPA MSE** over 5-step open-loop rollouts against LayerNorm EMA targets,

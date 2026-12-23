@@ -20,7 +20,11 @@ def main(argv=None):
     parser.add_argument('--logdir', default=None, help='Run directory or its tensorboard subdirectory')
     parser.add_argument('--headless', action='store_true', help='Run JEPA play without opening a pygame window')
     for key, value in DEFAULTS.items():
-        parser.add_argument('--' + key.replace('_', '-'), type=type(value), default=None)
+        flag = '--' + key.replace('_', '-')
+        if isinstance(value, bool):
+            parser.add_argument(flag, action=argparse.BooleanOptionalAction, default=None)
+        else:
+            parser.add_argument(flag, type=type(value), default=None)
     args = parser.parse_args(argv)
     try:
         c = load(args.settings)

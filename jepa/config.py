@@ -44,6 +44,11 @@ DEFAULTS = {
     'std_target': 1.0,
     'checkpoint_frequency': 5,
     'device': 'auto',
+    'precision': 'auto',
+    'compile': False,
+    'data_workers': 4,
+    'shard_cache_size': 1024,
+    'preload_dataset': False,
     'dynamics_output': 'jepa/checkpoints/jepa',
     'dynamics_resume': '',
     # Latent-space CEM gameplay & evaluation
@@ -75,15 +80,26 @@ def save(values, path=SETTINGS):
 
 def validate(c, command=None):
     for key, default in DEFAULTS.items():
-        if isinstance(default, (int, float)) and not math.isfinite(c[key]):
-            raise ValueError(f'{key} must be finite')
+        if isinstance(default, bool):
+            if not isinstance(c[key], bool):
+                raise ValueError(f'{key} must be a boolean')
+            continue
+        if isinstance(default, (int, float)):
+            if isinstance(c[key], bool) or not math.isfinite(c[key]):
+                raise ValueError(f'{key} must be finite')
         if isinstance(default, int) and int(c[key]) != c[key]:
             raise ValueError(f'{key} must be an integer')
 
     if c['seed'] < 0:
         raise ValueError('seed must be nonnegative')
+    if c['data_workers'] < 0:
+        raise ValueError('data_workers must be nonnegative')
+    if c['shard_cache_size'] < 0:
+        raise ValueError('shard_cache_size must be nonnegative')
     if c['device'] not in ('auto', 'cpu', 'mps', 'cuda'):
         raise ValueError('device must be auto, cpu, mps, or cuda')
+    if c['precision'] not in ('auto', 'bf16', 'fp32'):
+        raise ValueError('precision must be auto, bf16, or fp32')
 
     positive_ints = (
         'collection_workers', 'episodes', 'episode_limit', 'random_hold_max',

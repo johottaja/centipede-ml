@@ -5,7 +5,6 @@ import copy
 import math
 import torch
 from torch import nn
-from torch.nn import functional as F
 
 from jepa.model.encoder import PatchViTEncoder, gather_tokens
 from jepa.model.heads import TaskHeads
@@ -96,6 +95,21 @@ class ActionConditionedJEPA(nn.Module):
         self.target_encoder.eval()
         return self
 
+    def compile_submodules(self, **compile_kwargs) -> 'ActionConditionedJEPA':
+        """Compile compute-heavy ViT and head submodules in place without changing state_dict keys."""
+        for module in (
+            self.encoder,
+            self.target_encoder,
+            self.spatial_predictor,
+            self.dynamics,
+            self.heads.pool,
+            self.heads.reward_net,
+            self.heads.continuation_net,
+            self.heads.value_net,
+        ):
+            module.compile(**compile_kwargs)
+        return self
+
     @torch.no_grad()
     def update_target(self, decay: float) -> None:
         for target, online in zip(
@@ -108,16 +122,23 @@ class ActionConditionedJEPA(nn.Module):
 
     @torch.no_grad()
     def encode_target(self, frames: torch.Tensor) -> torch.Tensor:
-        tokens = self.target_encoder(frames)
-        return F.layer_norm(tokens, (self.latent_dim,))
+        return self.target_encoder(frames)
+
+    @torch.no_grad()
+    def encode_all_targets(self, frames: torch.Tensor, max_chunk: int = 2048) -> torch.Tensor:
+        """Encode (B, T, C, H_img, W_img) frames in a single batched target_encoder pass."""
+        batch, steps = frames.shape[0], frames.shape[1]
+        flat = frames.flatten(0, 1)
+        if flat.shape[0] <= max_chunk:
+            encoded = self.encode_target(flat)
+        else:
+            encoded = torch.cat([self.encode_target(chunk) for chunk in flat.split(max_chunk)])
+        return encoded.reshape(batch, steps, self.num_patches, self.latent_dim)
 
     @torch.no_grad()
     def future_targets(self, frames: torch.Tensor) -> torch.Tensor:
         # frames: (B, H+1, C, H_img, W_img) -> targets: (B, H, N, D)
-        batch, steps = frames.shape[0], frames.shape[1] - 1
-        flat = frames[:, 1:].flatten(0, 1)
-        encoded = torch.cat([self.encode_target(chunk) for chunk in flat.split(batch)])
-        return encoded.reshape(batch, steps, self.num_patches, self.latent_dim)
+        return self.encode_all_targets(frames[:, 1:])
 
     def predict_next(self, z: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
         return self.dynamics(z, action)
@@ -157,6 +178,7 @@ class ActionConditionedJEPA(nn.Module):
         terminals: torch.Tensor | None = None,
         returns: torch.Tensor | None = None,
         value_mask: torch.Tensor | None = None,
+        v0_mask: torch.Tensor | None = None,
         has_rewards: bool = False,
         detach_task_heads: bool = True,
         mask_generator: torch.Generator | None = None,
@@ -164,16 +186,20 @@ class ActionConditionedJEPA(nn.Module):
         tensor_metrics: bool = False,
     ) -> tuple[torch.Tensor, dict]:
         # frames: (B, H+1, C, H_img, W_img); actions, mask: (B, H).
+        need_spatial = mask_ratio > 0 and spatial_weight > 0
         if embeddings is None:
             initial = self.encode(frames[:, 0])
-            initial_target = (
-                self.encode_target(frames[:, 0]) if (mask_ratio > 0 and spatial_weight > 0) else None
-            )
-            targets = self.future_targets(frames)
+            if need_spatial:
+                all_targets = self.encode_all_targets(frames)
+                initial_target = all_targets[:, 0]
+                targets = all_targets[:, 1:]
+            else:
+                initial_target = None
+                targets = self.future_targets(frames)
         else:
             initial, initial_target, targets = embeddings
 
-        if mask_ratio > 0 and spatial_weight > 0:
+        if need_spatial:
             block_mask = sample_block_masks(
                 frames.shape[0],
                 self.grid_size,
@@ -190,13 +216,13 @@ class ActionConditionedJEPA(nn.Module):
             if initial_target is None:
                 initial_target = self.encode_target(frames[:, 0])
             tgt_masked = gather_tokens(initial_target, block_mask.target_indices)
-            spatial_mse = (pred_masked - tgt_masked).square().mean()
+            spatial_mse = (pred_masked.float() - tgt_masked.float()).square().mean()
         else:
-            spatial_mse = torch.zeros((), device=frames.device, dtype=initial.dtype)
+            spatial_mse = torch.zeros((), device=frames.device, dtype=torch.float32)
 
         rolled = self.rollout(initial, actions, mask)
-        step_errors = (rolled - targets).square().mean(dim=(-1, -2))
-        latent_mse = masked_mean(step_errors, mask)
+        step_errors = (rolled.float() - targets.float()).square().mean(dim=(-1, -2))
+        latent_mse = masked_mean(step_errors, mask.float())
 
         variance, covariance, std = patch_vicreg_loss(initial, std_target)
 
@@ -210,6 +236,7 @@ class ActionConditionedJEPA(nn.Module):
             terminals=terminals,
             returns=returns,
             value_mask=value_mask,
+            v0_mask=v0_mask,
             has_rewards=has_rewards,
             detach_latents=detach_task_heads,
         )
@@ -268,8 +295,8 @@ class ActionConditionedJEPA(nn.Module):
                 ('persistence_mse', persistence),
                 ('shuffled_action_mse', shuffled),
             ):
-                err = (prediction - targets[:, step]).square().mean(dim=(-1, -2))
-                sums[name] = sums[name] + (err * valid).sum()
+                err = (prediction.float() - targets[:, step].float()).square().mean(dim=(-1, -2))
+                sums[name] = sums[name] + (err * valid.float()).sum()
             if step + 1 in (1, 5, 15):
                 for name, value in sums.items():
                     result[f'{name}_{step + 1}'] = (value, count)

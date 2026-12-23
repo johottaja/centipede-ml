@@ -1,6 +1,7 @@
 """Action-Conditioned JEPA training loop with EMA schedule, masking, and exact resume."""
 from __future__ import annotations
 
+import contextlib
 import json
 import random
 import time
@@ -8,10 +9,18 @@ import uuid
 from pathlib import Path
 import numpy as np
 import torch
+from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 
 from jepa.config import validate
-from jepa.data import SequenceDataset
+from jepa.data import (
+    EpochBatchSampler,
+    SequenceDataset,
+    batch_slices,
+    close_loader,
+    make_sequence_loader,
+    prepare_batch,
+)
 from jepa.model import ActionConditionedJEPA, ema_decay_schedule, metric_values
 from jepa.runtime import (
     CHECKPOINT_VERSION,
@@ -50,15 +59,29 @@ def load_model(path, device='cpu') -> tuple[ActionConditionedJEPA, dict]:
     return model, ck
 
 
-def batch_slices(length: int, batch: int):
-    """Merge a singleton tail so variance is measured on at least two windows."""
-    offset = 0
-    while offset < length:
-        end = min(offset + batch, length)
-        if length - end == 1:
-            end = length
-        yield slice(offset, end)
-        offset = end
+def resolve_amp_dtype(device: torch.device, precision: str = 'auto') -> torch.dtype | None:
+    """Return torch.bfloat16 when mixed precision should be active on device, or None for fp32."""
+    if precision == 'fp32':
+        return None
+    if precision == 'bf16':
+        if device.type == 'cuda' and not torch.cuda.is_bf16_supported():
+            raise ValueError('CUDA device does not support bfloat16; choose fp32 or auto.')
+        if device.type == 'mps' and not torch.amp.is_autocast_available('mps'):
+            raise ValueError('MPS device does not support bfloat16 autocast; choose fp32 or auto.')
+        return torch.bfloat16
+    if precision == 'auto':
+        if device.type == 'cuda' and torch.cuda.is_bf16_supported():
+            return torch.bfloat16
+        if device.type == 'mps' and torch.amp.is_autocast_available('mps'):
+            return torch.bfloat16
+        return None
+    raise ValueError(f'Unknown precision mode: {precision}')
+
+
+def autocast_context(device: torch.device, amp_dtype: torch.dtype | None):
+    if amp_dtype is None:
+        return contextlib.nullcontext()
+    return torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=True)
 
 
 def _weighted_means(sums: dict, weights: dict, device: torch.device) -> dict[str, float]:
@@ -75,63 +98,102 @@ def _accumulate_metrics(sums: dict, weights: dict, metrics: dict, mask_sum, wind
         weights[key] = weights.get(key, 0.0) + weight
 
 
-def _evaluate(model: ActionConditionedJEPA, validation: SequenceDataset, c: dict, device: torch.device, cancel: Cancellation):
+def _evaluate(
+    model: ActionConditionedJEPA,
+    validation: SequenceDataset,
+    c: dict,
+    device: torch.device,
+    cancel: Cancellation,
+    *,
+    loader: DataLoader | None = None,
+    amp_dtype: torch.dtype | None = None,
+):
     model.eval()
     sums, weights, rollout_sums = {}, {}, {}
     count = 0
     val_start = time.monotonic()
-    val_mask_rng = torch.Generator()
+    mask_rng_device = device if device.type == 'cuda' else torch.device('cpu')
+    val_mask_rng = torch.Generator(device=mask_rng_device)
     val_mask_rng.manual_seed(c['seed'] + 100003)
     eval_horizon = max(15, c['horizon'])
+    frame_dtype = amp_dtype if amp_dtype is not None else torch.float32
+    owns_loader = loader is None
+    if owns_loader:
+        sampler = EpochBatchSampler(validation.indices, batch_size=c['dynamics_batch'])
+        loader = make_sequence_loader(
+            validation,
+            eval_horizon,
+            sampler,
+            num_workers=c.get('data_workers', 0),
+            pin_memory=device.type == 'cuda',
+            persistent_workers=False,
+        )
 
-    with torch.no_grad():
-        for section in batch_slices(len(validation), c['dynamics_batch']):
-            if cancel.cancelled:
-                return None
-            selected = validation.indices[section]
-            batch = validation.training_batch(selected, eval_horizon, device)
-            frames = batch['frames']
-            actions = batch['actions']
-            mask = batch['mask']
-            h = c['horizon']
+    try:
+        with torch.no_grad():
+            for raw_batch in loader:
+                if cancel.cancelled:
+                    return None
+                batch = prepare_batch(
+                    raw_batch, device, frame_dtype=frame_dtype, has_rewards=validation.has_rewards
+                )
+                frames = batch['frames']
+                actions = batch['actions']
+                mask = batch['mask']
+                batch_count = int(frames.shape[0])
+                h = c['horizon']
 
-            initial = model.encode(frames[:, 0])
-            initial_target = (
-                model.encode_target(frames[:, 0]) if (c['mask_ratio'] > 0 and c['spatial_weight'] > 0) else None
-            )
-            targets = model.future_targets(frames)
+                need_spatial = c['mask_ratio'] > 0 and c['spatial_weight'] > 0
+                with autocast_context(device, amp_dtype):
+                    initial = model.encode(frames[:, 0])
+                    if need_spatial:
+                        all_targets = model.encode_all_targets(frames)
+                        initial_target = all_targets[:, 0]
+                        targets = all_targets[:, 1:]
+                    else:
+                        initial_target = None
+                        targets = model.future_targets(frames)
 
-            loss, metrics = model.objective(
-                frames[:, :h + 1],
-                actions[:, :h],
-                mask[:, :h],
-                c['variance_weight'],
-                c['covariance_weight'],
-                c['std_target'],
-                mask_ratio=c['mask_ratio'],
-                mask_blocks=c['mask_blocks'],
-                spatial_weight=c['spatial_weight'],
-                task_weight=c['task_weight'],
-                rewards=batch['rewards'][:, :h],
-                terminals=batch['terminals'][:, :h],
-                returns=batch['returns'][:, :h + 1],
-                value_mask=batch['value_mask'][:, :h],
-                has_rewards=batch['has_rewards'],
-                mask_generator=val_mask_rng,
-                embeddings=(initial, initial_target, targets[:, :h]),
-                tensor_metrics=True,
-            )
-            _accumulate_metrics(sums, weights, {'loss': loss.detach(), **metrics}, mask[:, :h].sum(), len(selected))
+                    loss, metrics = model.objective(
+                        frames[:, :h + 1],
+                        actions[:, :h],
+                        mask[:, :h],
+                        c['variance_weight'],
+                        c['covariance_weight'],
+                        c['std_target'],
+                        mask_ratio=c['mask_ratio'],
+                        mask_blocks=c['mask_blocks'],
+                        spatial_weight=c['spatial_weight'],
+                        task_weight=c['task_weight'],
+                        rewards=batch['rewards'][:, :h],
+                        terminals=batch['terminals'][:, :h],
+                        returns=batch['returns'][:, :h + 1],
+                        value_mask=batch['value_mask'][:, :h],
+                        v0_mask=batch['v0_mask'],
+                        has_rewards=batch['has_rewards'],
+                        mask_generator=val_mask_rng,
+                        embeddings=(initial, initial_target, targets[:, :h]),
+                        tensor_metrics=True,
+                    )
+                    _accumulate_metrics(
+                        sums, weights, {'loss': loss.detach(), **metrics}, mask[:, :h].sum(), batch_count
+                    )
 
-            rollout = model.rollout_metrics(
-                frames[:, :16], actions[:, :15], mask[:, :15], (initial, targets[:, :15]), True
-            )
-            for key, (value, weight) in rollout.items():
-                old_value, old_weight = rollout_sums.get(key, (0.0, 0.0))
-                rollout_sums[key] = (old_value + value, old_weight + weight)
+                    rollout = model.rollout_metrics(
+                        frames[:, :16], actions[:, :15], mask[:, :15], (initial, targets[:, :15]), True
+                    )
+                for key, (value, weight) in rollout.items():
+                    old_value, old_weight = rollout_sums.get(key, (0.0, 0.0))
+                    rollout_sums[key] = (old_value + value, old_weight + weight)
 
-            count += len(selected)
-            progress(val_start, count, len(validation), phase='validation')
+                count += batch_count
+                progress(val_start, count, len(validation), phase='validation')
+                del raw_batch, batch
+                if cancel.cancelled:
+                    return None
+    finally:
+        if owns_loader:
+            close_loader(loader)
 
     combined = _weighted_means(sums, weights, device)
     rollout_means = metric_values(
@@ -152,10 +214,25 @@ def train(c: dict, stage: str = 'dynamics') -> None:
     np.random.seed(c['seed'])
     torch.manual_seed(c['seed'])
     device = device_for(c['device'])
-    emit('device', device=str(device))
+    amp_dtype = resolve_amp_dtype(device, c['precision'])
+    frame_dtype = amp_dtype if amp_dtype is not None else torch.float32
+    resolved_precision = 'bf16' if amp_dtype == torch.bfloat16 else 'fp32'
+    if device.type == 'cuda':
+        torch.set_float32_matmul_precision('high')
+    emit('device', device=str(device), precision=resolved_precision, compiled=bool(c['compile']))
 
-    training = SequenceDataset(c['dataset'], 'train')
-    validation = SequenceDataset(c['dataset'], 'validation')
+    training = SequenceDataset(
+        c['dataset'],
+        'train',
+        shard_cache_size=c['shard_cache_size'],
+        preload=c['preload_dataset'],
+    )
+    validation = SequenceDataset(
+        c['dataset'],
+        'validation',
+        shard_cache_size=c['shard_cache_size'],
+        preload=c['preload_dataset'],
+    )
     if len(training) < 2 or not len(validation):
         raise ValueError('Need at least two training transitions and one validation transition.')
     if not training.has_rewards:
@@ -168,7 +245,8 @@ def train(c: dict, stage: str = 'dynamics') -> None:
     optimizer = torch.optim.AdamW(parameters, lr=c['dynamics_lr'], weight_decay=1e-4)
 
     rng = np.random.default_rng(c['seed'])
-    mask_rng = torch.Generator()
+    mask_rng_device = device if device.type == 'cuda' else torch.device('cpu')
+    mask_rng = torch.Generator(device=mask_rng_device)
     mask_rng.manual_seed(c['seed'] + 17)
 
     epoch = cursor = updates = 0
@@ -204,7 +282,9 @@ def train(c: dict, stage: str = 'dynamics') -> None:
         rng.bit_generator.state = ck['numpy_rng']
         torch.set_rng_state(ck['torch_rng'].cpu())
         if ck.get('mask_rng') is not None:
-            mask_rng.set_state(ck['mask_rng'].cpu())
+            saved_mask_rng = ck['mask_rng'].cpu()
+            if saved_mask_rng.numel() == mask_rng.get_state().numel():
+                mask_rng.set_state(saved_mask_rng)
         if device.type == 'cuda' and ck.get('cuda_rng') is not None:
             torch.cuda.set_rng_state_all([state.cpu() for state in ck['cuda_rng']])
         if device.type == 'mps' and ck.get('mps_rng') is not None:
@@ -212,6 +292,13 @@ def train(c: dict, stage: str = 'dynamics') -> None:
         train_sums, train_weights, train_count, history = (
             ck[k] for k in ('train_sums', 'train_weights', 'train_count', 'history')
         )
+
+    if c['compile']:
+        if device.type == 'mps':
+            emit('log', text='torch.compile is skipped on MPS due to Metal inductor limitations; running eager.')
+        else:
+            model.compile_submodules()
+            emit('log', text='Compiled JEPA submodules with torch.compile.')
 
     output = Path(c['dynamics_output'])
     if (
@@ -255,7 +342,7 @@ def train(c: dict, stage: str = 'dynamics') -> None:
                 'history': history,
                 'numpy_rng': rng.bit_generator.state,
                 'torch_rng': torch.get_rng_state(),
-                'mask_rng': mask_rng.get_state(),
+                'mask_rng': mask_rng.get_state().cpu(),
                 'cuda_rng': torch.cuda.get_rng_state_all() if device.type == 'cuda' else None,
                 'mps_rng': torch.mps.get_rng_state() if device.type == 'mps' else None,
             },
@@ -269,116 +356,157 @@ def train(c: dict, stage: str = 'dynamics') -> None:
     total_updates = max(c['dynamics_epochs'] * updates_per_epoch, 1)
     initial_progress = epoch * len(training) + cursor
 
-    with SummaryWriter(
-        str(output / 'tensorboard'),
-        flush_secs=10,
-        purge_step=updates + 1 if resume else None,
-    ) as writer:
-        def record(kind: str, metrics: dict, **fields) -> None:
-            event = {'type': kind, 'updates': updates, **fields, **metrics}
-            history.append(event)
-            with (output / 'metrics.jsonl').open('a') as log:
-                log.write(json.dumps(event) + '\n')
-            split = 'validation' if kind == 'validation' else 'train'
-            for key, value in metrics.items():
-                writer.add_scalar(f'{key}/{split}', value, updates)
-            emit(kind, **{k: v for k, v in event.items() if k != 'type'})
+    pin_memory = device.type == 'cuda'
+    num_workers = int(c['data_workers'])
+    train_sampler = EpochBatchSampler(batch_size=c['dynamics_batch'])
+    train_loader = make_sequence_loader(
+        training,
+        c['horizon'],
+        train_sampler,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        persistent_workers=num_workers > 0,
+    )
+    val_sampler = EpochBatchSampler(validation.indices, batch_size=c['dynamics_batch'])
+    val_loader = make_sequence_loader(
+        validation,
+        max(15, c['horizon']),
+        val_sampler,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        persistent_workers=num_workers > 0,
+    )
 
-        writer.add_text('run/config', json.dumps(c, indent=2), updates)
-        emit('start', stage='dynamics', total=total)
-        for event in history:
-            emit('history', event=event)
-        last_report = time.monotonic()
+    try:
+        with SummaryWriter(
+            str(output / 'tensorboard'),
+            flush_secs=10,
+            purge_step=updates + 1 if resume else None,
+        ) as writer:
+            def record(kind: str, metrics: dict, **fields) -> None:
+                event = {'type': kind, 'updates': updates, **fields, **metrics}
+                history.append(event)
+                with (output / 'metrics.jsonl').open('a') as log:
+                    log.write(json.dumps(event) + '\n')
+                split = 'validation' if kind == 'validation' else 'train'
+                for key, value in metrics.items():
+                    writer.add_scalar(f'{key}/{split}', value, updates)
+                emit(kind, **{k: v for k, v in event.items() if k != 'type'})
 
-        while epoch < c['dynamics_epochs'] and not cancel.cancelled:
-            if order is None:
-                order = training.sample_order(rng)
-                train_sums, train_weights, train_count = {}, {}, 0
-            model.train()
-            for section in batch_slices(len(order) - cursor, c['dynamics_batch']):
+            writer.add_text('run/config', json.dumps(c, indent=2), updates)
+            emit('start', stage='dynamics', total=total)
+            for event in history:
+                emit('history', event=event)
+            last_report = time.monotonic()
+            last_finite_check = updates
+
+            while epoch < c['dynamics_epochs'] and not cancel.cancelled:
+                if order is None:
+                    order = training.sample_order(rng)
+                    train_sums, train_weights, train_count = {}, {}, 0
+                model.train()
+                if cursor < len(order):
+                    train_sampler.set_order(order, cursor)
+                    for raw_batch in train_loader:
+                        if cancel.cancelled:
+                            break
+                        batch = prepare_batch(
+                            raw_batch, device, frame_dtype=frame_dtype, has_rewards=training.has_rewards
+                        )
+                        count = int(batch['frames'].shape[0])
+                        optimizer.zero_grad(set_to_none=True)
+                        with autocast_context(device, amp_dtype):
+                            loss, metrics = model.objective(
+                                batch['frames'],
+                                batch['actions'],
+                                batch['mask'],
+                                c['variance_weight'],
+                                c['covariance_weight'],
+                                c['std_target'],
+                                mask_ratio=c['mask_ratio'],
+                                mask_blocks=c['mask_blocks'],
+                                spatial_weight=c['spatial_weight'],
+                                task_weight=c['task_weight'],
+                                rewards=batch['rewards'],
+                                terminals=batch['terminals'],
+                                returns=batch['returns'],
+                                value_mask=batch['value_mask'],
+                                v0_mask=batch['v0_mask'],
+                                has_rewards=batch['has_rewards'],
+                                mask_generator=mask_rng,
+                                tensor_metrics=True,
+                            )
+                        loss.backward()
+                        torch.nn.utils.clip_grad_norm_(parameters, 10, error_if_nonfinite=False)
+                        optimizer.step()
+
+                        current_ema = ema_decay_schedule(updates, total_updates, c['ema_decay'], c['ema_decay_end'])
+                        model.update_target(current_ema)
+                        cursor += count
+                        updates += 1
+                        train_count += count
+                        _accumulate_metrics(
+                            train_sums, train_weights, {'loss': loss.detach(), **metrics}, batch['mask'].sum(), count
+                        )
+
+                        if updates % 100 == 0 or cursor == len(order) or time.monotonic() - last_report >= 2:
+                            running = _weighted_means(train_sums, train_weights, device)
+                            if not all(np.isfinite(v) for v in running.values()):
+                                raise ValueError('Non-finite objective; inspect data or lower the learning rate.')
+                            last_finite_check = updates
+                            current = epoch * len(training) + cursor
+                            elapsed = time.monotonic() - start
+                            record(
+                                'progress',
+                                running,
+                                current=current,
+                                total=total,
+                                phase='dynamics',
+                                epoch=epoch + 1,
+                                epoch_position=current / len(training),
+                                ema_decay=current_ema,
+                                elapsed=elapsed,
+                                eta=elapsed / max(current - initial_progress, 1) * (total - current),
+                                steps_per_sec=(current - initial_progress) / max(elapsed, 1e-6),
+                            )
+                            last_report = time.monotonic()
+                        del raw_batch, batch, loss
+                        if cancel.cancelled:
+                            break
+
+                if train_sums and last_finite_check != updates:
+                    running = _weighted_means(train_sums, train_weights, device)
+                    if not all(np.isfinite(v) for v in running.values()):
+                        raise ValueError('Non-finite objective; inspect data or lower the learning rate.')
+                    last_finite_check = updates
+
                 if cancel.cancelled:
                     break
-                count = section.stop - section.start
-                selected = order[cursor:cursor + count]
-                batch = training.training_batch(selected, c['horizon'], device)
-                optimizer.zero_grad(set_to_none=True)
-                loss, metrics = model.objective(
-                    batch['frames'],
-                    batch['actions'],
-                    batch['mask'],
-                    c['variance_weight'],
-                    c['covariance_weight'],
-                    c['std_target'],
-                    mask_ratio=c['mask_ratio'],
-                    mask_blocks=c['mask_blocks'],
-                    spatial_weight=c['spatial_weight'],
-                    task_weight=c['task_weight'],
-                    rewards=batch['rewards'],
-                    terminals=batch['terminals'],
-                    returns=batch['returns'],
-                    value_mask=batch['value_mask'],
-                    has_rewards=batch['has_rewards'],
-                    mask_generator=mask_rng,
-                    tensor_metrics=True,
+
+                val_metrics = _evaluate(
+                    model, validation, c, device, cancel, loader=val_loader, amp_dtype=amp_dtype
                 )
-                if not torch.isfinite(loss):
-                    raise ValueError('Non-finite objective; inspect data or lower the learning rate.')
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(parameters, 10, error_if_nonfinite=True)
-                optimizer.step()
+                if val_metrics is None or cancel.cancelled:
+                    break
+                epoch += 1
+                cursor = 0
+                order = None
+                record('validation', val_metrics, epoch=epoch)
+                if val_metrics['latent_mse'] < best:
+                    best = val_metrics['latent_mse']
+                    checkpoint('best.pt')
+                if epoch % c['checkpoint_frequency'] == 0:
+                    checkpoint(f'epoch_{epoch:04d}.pt')
+                checkpoint('current.pt')
+                writer.flush()
 
-                current_ema = ema_decay_schedule(updates, total_updates, c['ema_decay'], c['ema_decay_end'])
-                model.update_target(current_ema)
-                cursor += count
-                updates += 1
-                train_count += count
-                _accumulate_metrics(
-                    train_sums, train_weights, {'loss': loss.detach(), **metrics}, batch['mask'].sum(), count
-                )
-
-                if updates % 10 == 0 or cursor == len(order) or time.monotonic() - last_report >= 2:
-                    running = _weighted_means(train_sums, train_weights, device)
-                    current = epoch * len(training) + cursor
-                    elapsed = time.monotonic() - start
-                    record(
-                        'progress',
-                        running,
-                        current=current,
-                        total=total,
-                        phase='dynamics',
-                        epoch=epoch + 1,
-                        epoch_position=current / len(training),
-                        ema_decay=current_ema,
-                        elapsed=elapsed,
-                        eta=elapsed / max(current - initial_progress, 1) * (total - current),
-                        steps_per_sec=(current - initial_progress) / max(elapsed, 1e-6),
-                    )
-                    writer.flush()
-                    last_report = time.monotonic()
-                del batch, loss
-
-            if cancel.cancelled:
-                break
-
-            val_metrics = _evaluate(model, validation, c, device, cancel)
-            if val_metrics is None or cancel.cancelled:
-                break
-            epoch += 1
-            cursor = 0
-            order = None
-            record('validation', val_metrics, epoch=epoch)
-            if val_metrics['latent_mse'] < best:
-                best = val_metrics['latent_mse']
-                checkpoint('best.pt')
-            if epoch % c['checkpoint_frequency'] == 0:
-                checkpoint(f'epoch_{epoch:04d}.pt')
+            checkpoint('cancelled.pt' if cancel.cancelled else 'final.pt')
             checkpoint('current.pt')
             writer.flush()
-
-        checkpoint('cancelled.pt' if cancel.cancelled else 'final.pt')
-        checkpoint('current.pt')
-        writer.flush()
-        emit('done', cancelled=cancel.cancelled, elapsed=time.monotonic() - start, epoch=epoch)
+            emit('done', cancelled=cancel.cancelled, elapsed=time.monotonic() - start, epoch=epoch)
+    finally:
+        close_loader(train_loader)
+        close_loader(val_loader)
 
 
 if __name__ == '__main__':

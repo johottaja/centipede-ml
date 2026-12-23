@@ -47,6 +47,11 @@ GROUPS = {
         ('std_target', 'Latent standard deviation target', ''),
         ('seed', 'Seed', ''),
         ('checkpoint_frequency', 'Checkpoint frequency (epochs)', ''),
+        ('precision', 'Mixed precision', 'precision'),
+        ('compile', 'Compile model (torch.compile)', 'bool'),
+        ('data_workers', 'DataLoader workers (0 = main thread)', ''),
+        ('shard_cache_size', 'Shard mmap cache size (0 = all)', ''),
+        ('preload_dataset', 'Preload uint8 frames into RAM', 'bool'),
         ('dynamics_output', 'Run output directory', 'directory'),
         ('dynamics_resume', 'Resume JEPA checkpoint (optional)', 'file'),
     ],
@@ -223,7 +228,10 @@ class Launcher:
         self.dashboards = []
         self.loss_plot = None
         values = load()
-        self.variables = {k: tk.StringVar(value=str(values[k])) for k in DEFAULTS}
+        self.variables = {
+            k: tk.BooleanVar(value=bool(values[k])) if isinstance(DEFAULTS[k], bool) else tk.StringVar(value=str(values[k]))
+            for k in DEFAULTS
+        }
         self.buttons = []
         self.notebook = None
         self.closing = False
@@ -260,9 +268,15 @@ class Launcher:
             all_fields = fields + [('device', 'Device', 'device')]
             for row, (key, label, kind) in enumerate(all_fields):
                 ttk.Label(form, text=label).grid(row=row, column=0, sticky='w', padx=(0, 12), pady=5)
-                if kind in ('resolution', 'device'):
-                    choices = {'resolution': (64, 84, 128, 192, 256), 'device': ('auto', 'cpu', 'mps', 'cuda')}[kind]
+                if kind in ('resolution', 'device', 'precision'):
+                    choices = {
+                        'resolution': (64, 84, 128, 192, 256),
+                        'device': ('auto', 'cpu', 'mps', 'cuda'),
+                        'precision': ('auto', 'bf16', 'fp32'),
+                    }[kind]
                     widget = ttk.Combobox(form, textvariable=self.variables[key], values=choices, state='readonly')
+                elif kind == 'bool':
+                    widget = ttk.Checkbutton(form, variable=self.variables[key])
                 else:
                     widget = ttk.Entry(form, textvariable=self.variables[key])
                 widget.grid(row=row, column=1, sticky='ew', pady=5)
@@ -342,7 +356,10 @@ class Launcher:
         c = {}
         for key, default in DEFAULTS.items():
             try:
-                c[key] = type(default)(self.variables[key].get())
+                if isinstance(default, bool):
+                    c[key] = bool(self.variables[key].get())
+                else:
+                    c[key] = type(default)(self.variables[key].get())
             except ValueError:
                 raise ValueError(f'{key}: enter a valid {type(default).__name__}') from None
         validate(c)
@@ -371,7 +388,11 @@ class Launcher:
         if command == 'play-headless':
             args.append('--headless')
         for key, value in c.items():
-            args.extend(['--' + key.replace('_', '-'), str(value)])
+            flag = key.replace('_', '-')
+            if isinstance(DEFAULTS[key], bool):
+                args.append(f'--{flag}' if value else f'--no-{flag}')
+            else:
+                args.extend([f'--{flag}', str(value)])
         try:
             proc = subprocess.Popen(
                 args, cwd=PROJECT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1

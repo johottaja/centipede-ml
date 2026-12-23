@@ -6,6 +6,7 @@ from unittest.mock import patch
 import tkinter as tk
 from jepa.config import DEFAULTS, save, load
 from jepa.gui import Launcher
+from jepa.runtime import load_checkpoint
 from jepa.tests.test_pipeline import fixture
 
 
@@ -42,6 +43,7 @@ def main():
                 dynamics_epochs=1000,
                 dynamics_batch=4,
                 horizon=2,
+                data_workers=0,
                 device='cpu',
             ),
             settings,
@@ -67,7 +69,8 @@ def main():
             assert (work / 'jepa' / 'cancelled.pt').exists()
             assert all(str(b['state']) == 'normal' for b, _ in launcher.buttons)
             assert ticks > 10
-            launcher.variables['dynamics_epochs'].set('3')
+            cancelled_epoch = load_checkpoint(work / 'jepa' / 'cancelled.pt', 'dynamics')['epoch']
+            launcher.variables['dynamics_epochs'].set(str(cancelled_epoch + 2))
             launcher.variables['dynamics_resume'].set(str(work / 'jepa' / 'cancelled.pt'))
             launcher.launch('train-dynamics')
             pump(root, launcher, lambda: launcher.job is None)

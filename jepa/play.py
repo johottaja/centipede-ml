@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+import os
 from pathlib import Path
 import time
 import numpy as np
@@ -11,11 +12,11 @@ from jepa.config import validate
 from jepa.model import CategoricalCEMPlanner, FRAME_STACK, PlanResult
 from jepa.pixels import capture_frame, make_rollout_env
 from jepa.runtime import Cancellation, device_for, emit
-from jepa.train import load_model
+from jepa.train import autocast_context, load_model, resolve_amp_dtype
 
 ACTION_LABELS = (
     'NOOP', 'LEFT', 'RIGHT', 'UP', 'DOWN',
-    'FIRE', 'L+F', 'R+F', 'U+F', 'D+F',
+    'L+F', 'R+F', 'U+F', 'D+F', 'FIRE',
 )
 
 
@@ -68,12 +69,14 @@ def evaluate_episode(
     max_steps: int = 10000,
     on_step=None,
     cancel: Cancellation | None = None,
+    amp_dtype: torch.dtype | None = None,
 ) -> dict:
     """Play a single Centipede episode with the JEPA planner and return episode stats."""
     planner.reset()
     env.reset(seed=seed)
     buffer = FrameStackBuffer(resolution)
     stack = buffer.reset(capture_frame(env, resolution))
+    plan_device = next(planner.model.parameters()).device
 
     total_reward = 0.0
     steps = 0
@@ -84,7 +87,8 @@ def evaluate_episode(
     for _ in range(max_steps):
         if cancel is not None and cancel.cancelled:
             break
-        plan: PlanResult = planner.plan(stack)
+        with autocast_context(plan_device, amp_dtype):
+            plan: PlanResult = planner.plan(stack)
         _, reward, terminated, truncated, info = env.step(plan.action)
         total_reward += float(reward)
         steps += 1
@@ -174,12 +178,23 @@ def _make_visual_callback(fps: int):
 def play(c: dict, *, headless: bool = False) -> list[dict]:
     """Load a trained JEPA checkpoint and play Centipede via latent-space CEM planning."""
     validate(c, 'play')
+    if headless:
+        os.environ.setdefault('SDL_VIDEODRIVER', 'dummy')
+        os.environ.setdefault('SDL_AUDIODRIVER', 'dummy')
     cancel = Cancellation()
     device = device_for(c['device'])
-    emit('device', device=str(device))
+    amp_dtype = resolve_amp_dtype(device, c['precision'])
+    resolved_precision = 'bf16' if amp_dtype == torch.bfloat16 else 'fp32'
+    emit('device', device=str(device), precision=resolved_precision, compiled=bool(c['compile']))
 
     ck_path = resolve_jepa_checkpoint(c)
     model, ck = load_model(ck_path, device)
+    if c['compile']:
+        if device.type == 'mps':
+            emit('log', text='torch.compile is skipped on MPS due to Metal inductor limitations; running eager.')
+        else:
+            model.compile_submodules()
+            emit('log', text='Compiled JEPA submodules with torch.compile.')
     has_rewards = bool(ck.get('has_rewards', False))
     resolution = int(ck['preprocessing']['resolution'])
     if not has_rewards:
@@ -217,6 +232,7 @@ def play(c: dict, *, headless: bool = False) -> list[dict]:
                 max_steps=c['episode_limit'],
                 on_step=on_step,
                 cancel=cancel,
+                amp_dtype=amp_dtype,
             )
             summary['episode'] = episode + 1
             results.append(summary)

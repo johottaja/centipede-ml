@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import pickle
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,10 +11,17 @@ import numpy as np
 import torch
 
 from jepa.config import DEFAULTS, load, save, validate
-from jepa.data import FrameWriter, SequenceDataset
+from jepa.data import (
+    EpochBatchSampler,
+    FrameWriter,
+    SequenceDataset,
+    SequenceWindowDataset,
+    make_sequence_loader,
+    prepare_batch,
+)
 from jepa.model import ActionConditionedJEPA, PatchViTEncoder, patch_vicreg_loss
 from jepa.runtime import VERSION, CHECKPOINT_VERSION, load_checkpoint
-from jepa.train import batch_slices, train, load_model
+from jepa.train import batch_slices, load_model, resolve_amp_dtype, train
 
 
 def fixture(root, *, include_rewards=True):
@@ -74,6 +82,7 @@ class PipelineTests(unittest.TestCase):
             dynamics_batch=4,
             horizon=2,
             checkpoint_frequency=1,
+            data_workers=0,
             dynamics_output=str(self.root / 'jepa'),
         )
 
@@ -347,10 +356,173 @@ class PipelineTests(unittest.TestCase):
             ('covariance_weight', -1), ('dynamics_lr', float('nan')),
             ('resolution', 100), ('seed', -1), ('patch_size', 15),
             ('latent_dim', 14), ('mask_ratio', 1.0), ('plan_elites', 999),
+            ('data_workers', -1), ('shard_cache_size', -1),
+            ('precision', 'fp16'), ('compile', 1), ('preload_dataset', 'true'),
         ]:
             with self.assertRaises(ValueError, msg=f'{key}={value}'):
                 validate(DEFAULTS | {key: value})
         self.assertEqual([(s.start, s.stop) for s in batch_slices(9, 4)], [(0, 4), (4, 9)])
+
+    def test_shard_cache_and_uint8_preload_parity(self):
+        small_cache = SequenceDataset(self.root / 'data', 'train', shard_cache_size=2, preload=False)
+        full_cache = SequenceDataset(self.root / 'data', 'train', shard_cache_size=0, preload=False)
+        preloaded = SequenceDataset(self.root / 'data', 'train', preload=True)
+
+        self.assertEqual(small_cache.shard_cache_size, 2)
+        self.assertGreaterEqual(full_cache.shard_cache_size, len(full_cache.meta['shards']))
+        self.assertIsNotNone(preloaded._preload_tensor)
+        self.assertEqual(preloaded._preload_tensor.dtype, torch.uint8)
+        self.assertTrue(preloaded._preload_tensor.is_shared())
+
+        for idx in small_cache.indices:
+            ref = small_cache.sequence_targets(int(idx), 3)
+            full = full_cache.sequence_targets(int(idx), 3)
+            ram = preloaded.sequence_targets(int(idx), 3)
+            self.assertEqual(ref['frames'].dtype, np.uint8)
+            for key in ref:
+                np.testing.assert_array_equal(ref[key], full[key])
+                np.testing.assert_array_equal(ref[key], ram[key])
+
+        self.assertLessEqual(len(small_cache.cache), 2)
+        self.assertEqual(len(preloaded.cache), 0)
+
+        # Pickling (as done by spawn DataLoader workers) clears mmap cache and keeps preload access working.
+        unpickled_mmap = pickle.loads(pickle.dumps(small_cache))
+        unpickled_ram = pickle.loads(pickle.dumps(preloaded))
+        self.assertEqual(len(unpickled_mmap.cache), 0)
+        np.testing.assert_array_equal(
+            unpickled_mmap.sequence_targets(0, 3)['frames'],
+            unpickled_ram.sequence_targets(0, 3)['frames'],
+        )
+
+    def test_uint8_transfer_and_dataloader_parity(self):
+        ds = SequenceDataset(self.root / 'data', 'train', preload=True)
+        window_ds = SequenceWindowDataset(ds, horizon=3)
+        sample = window_ds[int(ds.indices[0])]
+        self.assertEqual(sample['frames'].dtype, torch.uint8)
+
+        sampler = EpochBatchSampler(ds.indices, batch_size=4)
+        loader = make_sequence_loader(ds, horizon=3, batch_sampler=sampler, num_workers=0, pin_memory=False)
+        raw_batches = list(loader)
+        self.assertEqual(len(raw_batches), 2)
+        self.assertEqual(raw_batches[0]['frames'].dtype, torch.uint8)
+
+        direct = ds.training_batch(ds.indices[:4], 3, 'cpu', frame_dtype=torch.float32)
+        prepared_fp32 = prepare_batch(raw_batches[0], torch.device('cpu'), frame_dtype=torch.float32, has_rewards=ds.has_rewards)
+        prepared_bf16 = prepare_batch(raw_batches[0], torch.device('cpu'), frame_dtype=torch.bfloat16, has_rewards=ds.has_rewards)
+
+        self.assertEqual(prepared_fp32['frames'].dtype, torch.float32)
+        self.assertEqual(prepared_bf16['frames'].dtype, torch.bfloat16)
+        torch.testing.assert_close(prepared_fp32['frames'], direct['frames'], rtol=0.0, atol=0.0)
+        torch.testing.assert_close(prepared_bf16['frames'].float(), direct['frames'], rtol=1e-2, atol=1e-2)
+        for key in ('actions', 'mask', 'rewards', 'terminals', 'returns', 'value_mask', 'v0_mask'):
+            self.assertTrue(torch.equal(prepared_fp32[key], direct[key]), key)
+
+    def test_multiworker_preload_and_exact_resume(self):
+        expected = self.run_train(self.c | dict(data_workers=0, preload_dataset=False))
+        multi = self.run_train(
+            self.c | dict(data_workers=2, preload_dataset=True, dynamics_output=str(self.root / 'multi'))
+        )
+        self.assert_same_model(expected, multi)
+
+        # Verify mid-epoch cancellation and resume with multi-worker DataLoader.
+        cancelled_output = self.root / 'multi_cancel'
+        c_multi = self.c | dict(data_workers=2, preload_dataset=True, dynamics_output=str(cancelled_output))
+
+        class Cancel:
+            cancelled = False
+
+        cancel = Cancel()
+        original = ActionConditionedJEPA.update_target
+
+        def stop_after_one(model, decay):
+            original(model, decay)
+            cancel.cancelled = True
+
+        with patch('jepa.train.Cancellation', return_value=cancel), \
+             patch.object(ActionConditionedJEPA, 'update_target', stop_after_one), \
+             contextlib.redirect_stdout(io.StringIO()):
+            train(c_multi)
+        resumed = self.run_train(c_multi | dict(dynamics_resume=str(cancelled_output / 'cancelled.pt')))
+        self.assert_same_model(expected, resumed)
+
+    def test_amp_resolution_bf16_step_parity_and_mps(self):
+        self.assertIsNone(resolve_amp_dtype(torch.device('cpu'), 'auto'))
+        self.assertEqual(resolve_amp_dtype(torch.device('cpu'), 'bf16'), torch.bfloat16)
+        self.assertIsNone(resolve_amp_dtype(torch.device('cpu'), 'fp32'))
+        with patch('torch.cuda.is_bf16_supported', return_value=True):
+            self.assertEqual(resolve_amp_dtype(torch.device('cuda'), 'auto'), torch.bfloat16)
+            self.assertEqual(resolve_amp_dtype(torch.device('cuda'), 'bf16'), torch.bfloat16)
+            self.assertIsNone(resolve_amp_dtype(torch.device('cuda'), 'fp32'))
+        with patch('torch.cuda.is_bf16_supported', return_value=False):
+            self.assertIsNone(resolve_amp_dtype(torch.device('cuda'), 'auto'))
+            with self.assertRaises(ValueError):
+                resolve_amp_dtype(torch.device('cuda'), 'bf16')
+
+        fp32_ck = self.run_train(self.c | dict(precision='fp32', dynamics_output=str(self.root / 'fp32')))
+        bf16_ck = self.run_train(self.c | dict(precision='bf16', dynamics_output=str(self.root / 'bf16')))
+        fp32_val = [row for row in fp32_ck['history'] if row['type'] == 'validation'][-1]
+        bf16_val = [row for row in bf16_ck['history'] if row['type'] == 'validation'][-1]
+        for key in ('loss', 'latent_mse', 'spatial_mse', 'reward_loss', 'continuation_loss'):
+            self.assertTrue(np.isfinite(bf16_val[key]), key)
+            self.assertAlmostEqual(fp32_val[key], bf16_val[key], delta=2e-2, msg=key)
+
+        if torch.backends.mps.is_available():
+            mps_ck = self.run_train(
+                self.c | dict(device='mps', precision='bf16', dynamics_output=str(self.root / 'mps_bf16'))
+            )
+            mps_val = [row for row in mps_ck['history'] if row['type'] == 'validation'][-1]
+            self.assertTrue(all(np.isfinite(v) for k, v in mps_val.items() if isinstance(v, (int, float))))
+
+    def test_compile_submodules_and_cli_flags(self):
+        model = ActionConditionedJEPA(
+            latent_dim=16, img_size=64, patch_size=16, encoder_depth=1, encoder_heads=2,
+            hidden_width=16, blocks=1, spatial_blocks=1, predictor_heads=2,
+        )
+        orig_keys = list(model.state_dict().keys())
+        model.compile_submodules(backend='eager')
+        self.assertEqual(list(model.state_dict().keys()), orig_keys)
+        frames = torch.rand(3, 4, 4, 64, 64)
+        actions = torch.randint(10, (3, 3))
+        mask = torch.ones(3, 3)
+        loss, _ = model.objective(frames, actions, mask)
+        loss.backward()
+        self.assertTrue(torch.isfinite(loss))
+
+        # Verify --compile flag wires into train() without breaking checkpoint state_dict keys.
+        called = []
+
+        def fake_compile(self_model, **kwargs):
+            called.append(True)
+            return self_model.compile_submodules.__wrapped__(self_model, backend='eager') if hasattr(
+                self_model.compile_submodules, '__wrapped__'
+            ) else self_model
+
+        with patch.object(ActionConditionedJEPA, 'compile_submodules', fake_compile):
+            ck = self.run_train(self.c | dict(compile=True, dynamics_output=str(self.root / 'compiled')))
+        self.assertTrue(called)
+        self.assertEqual(list(ck['model'].keys()), orig_keys)
+
+        # Verify CLI parsing of boolean flags (--compile / --no-compile, --preload-dataset).
+        from jepa import cli
+        captured = {}
+        with patch('jepa.train.train', side_effect=lambda cfg: captured.update(cfg)):
+            rc = cli.main([
+                'train-jepa',
+                '--dataset', str(self.root / 'data'),
+                '--dynamics-output', str(self.root / 'cli_out'),
+                '--compile',
+                '--preload-dataset',
+                '--precision', 'bf16',
+                '--data-workers', '2',
+                '--shard-cache-size', '256',
+            ])
+        self.assertEqual(rc, 0)
+        self.assertTrue(captured['compile'])
+        self.assertTrue(captured['preload_dataset'])
+        self.assertEqual(captured['precision'], 'bf16')
+        self.assertEqual(captured['data_workers'], 2)
+        self.assertEqual(captured['shard_cache_size'], 256)
 
     def test_dashboard_waiting_and_partial_line(self):
         from jepa.streamlit_inspector import read_metrics
@@ -396,6 +568,22 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual(steps.call_count, 4)
         finally:
             env.close()
+
+    def test_nonfinite_objective_raises_before_checkpoint(self):
+        orig_objective = ActionConditionedJEPA.objective
+
+        def nan_objective(self_model, *args, **kwargs):
+            loss, metrics = orig_objective(self_model, *args, **kwargs)
+            nan_loss = loss * float('nan')
+            return nan_loss, metrics
+
+        out = self.root / 'nan_run'
+        with patch.object(ActionConditionedJEPA, 'objective', nan_objective), \
+             contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, 'Non-finite objective'):
+                train(self.c | dict(dynamics_output=str(out)))
+        self.assertFalse((out / 'final.pt').exists())
+        self.assertFalse((out / 'best.pt').exists())
 
 
 if __name__ == '__main__':
